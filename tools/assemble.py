@@ -1,0 +1,33 @@
+"""Assemble a .pfasm file or a named example into a raw little-endian image."""
+import argparse
+from pathlib import Path
+from hashlib import sha256
+from check_isa import PROGRAMS, assemble
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--example", choices=sorted(PROGRAMS))
+    src.add_argument("--source", type=Path, help="user assembly file")
+    parser.add_argument("-o", "--output", required=True, type=Path)
+    parser.add_argument("--listing", action="store_true", help="print word addresses and hex words")
+    args = parser.parse_args()
+    if args.source and args.source.resolve() == args.output.resolve():
+        parser.error("choose an output path distinct from the input")
+    text = PROGRAMS[args.example] if args.example else args.source.read_text(encoding="utf-8")
+    try:
+        words = assemble(text)
+    except ValueError as error:
+        parser.error(str(error))
+    data = b"".join(w.to_bytes(2, "little") for w in words)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_bytes(data)
+    if args.listing:
+        for pc, word in enumerate(words):
+            print(f"{pc:02X}  {word:04X}")
+    print(f"{args.output}  {len(words)}/128 words, {len(data)} bytes  SHA-256 {sha256(data).hexdigest()}")
+
+
+if __name__ == "__main__":
+    main()

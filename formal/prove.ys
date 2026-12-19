@@ -1,0 +1,15 @@
+read_verilog -formal -sv src/pf_decode.v src/pf_engine.v src/sync_fifo.v src/pf_observer.v formal/safety.sv
+design -save inputs
+prep -top engine_safety -flatten
+async2sync
+chformal -lower
+opt_clean
+sat -verify -prove-asserts -set-assumes -tempinduct -seq 2 -maxsteps 6 -timeout 25
+
+design -load inputs
+prep -top response_window -flatten
+async2sync
+chformal -lower
+memory_map
+opt_clean
+sat -verify -prove-asserts -seq 12 -timeout 25

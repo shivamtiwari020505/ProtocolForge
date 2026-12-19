@@ -1,0 +1,45 @@
+# Adapted from TinyTapeout/ttihp-verilog-template.
+project:
+  title: "ProtocolForge"
+  author: "Shivam Tiwari"
+  discord: ""
+  description: "Programmable serial I/O with an independent response timing checker"
+  language: "Verilog"
+  clock_hz: 40000000
+  tiles: "8x4"
+  top_module: "tt_um_protocolforge"
+  source_files:
+    - "sync_fifo.v"
+    - "pf_link.v"
+    - "pf_decode.v"
+    - "pf_engine.v"
+    - "pf_observer.v"
+    - "project.v"
+
+pinout:
+  ui[0]: "ARG0"
+  ui[1]: "ARG1"
+  ui[2]: "ARG2"
+  ui[3]: "ARG3"
+  ui[4]: "ARG4"
+  ui[5]: "OP0"
+  ui[6]: "OP1"
+  ui[7]: "REQ"
+  uo[0]: "DATA0"
+  uo[1]: "DATA1"
+  uo[2]: "DATA2"
+  uo[3]: "DATA3"
+  uo[4]: "IRQ"
+  uo[5]: "RUN"
+  uo[6]: "ERROR"
+  uo[7]: "ACK"
+  uio[0]: "P0"
+  uio[1]: "P1"
+  uio[2]: "P2"
+  uio[3]: "P3"
+  uio[4]: "P4"
+  uio[5]: "P5"
+  uio[6]: "P6"
+  uio[7]: "P7"
+
+yaml_version: 6

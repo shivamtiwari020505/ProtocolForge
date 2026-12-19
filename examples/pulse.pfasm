@@ -1,0 +1,11 @@
+WATCH 0x10
+WAIT 4,RISE
+ARM 4,FALL
+poll: JMP BUSY,poll
+JMP PASS,yes
+LDI I,0
+JMP AL,emit
+yes: LDI I,1
+CAP 0x31
+emit: PUSH
+HALT

@@ -1,0 +1,634 @@
+"""Assemble and exercise the ProtocolForge example programs. Python 3.10+, no packages.
+
+Instruction-level design check only. Pin inputs are synchronized samples unless a
+fixture explicitly models the two sampling clocks. No host link or physical timing.
+"""
+import argparse
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+PROGRAMS = {path.stem: path.read_text(encoding="utf-8")
+            for path in sorted(EXAMPLES.glob("*.pfasm"))}
+
+# Instruction templates from bit 15 to bit 0. Letters mark operand fields.
+ROWS = (
+    ("HALT", "0000 0000 0000 0000"),
+    ("PULL", "0000 0000 0000 0001"),
+    ("PUSH", "0000 0000 0000 0010"),
+    ("IRQ", "0000 0000 0000 0011"),
+    ("RET", "0000 0000 0000 0100"),
+    ("SET", "0001 v000 mmmmmmmm"),
+    ("DIR", "0010 v000 mmmmmmmm"),
+    ("OUT", "0011 bppp 00000000"),
+    ("IN", "0100 bppp 00000000"),
+    ("DELAY", "0101 dddddddddddd"),
+    ("WAIT", "0110 ssppp 0000000"),
+    ("JMP", "0111 ccccc aaaaaaa"),
+    ("LDI", "1000 rr00 kkkkkkkk"),
+    ("LOOP", "1001 y0000 aaaaaaa"),
+    ("CMP", "1010 rr00 kkkkkkkk"),
+    ("CAP", "1011 0000 kkkkkkkk"),
+    ("CALL", "1100 00000 aaaaaaa"),
+    ("MOV", "1101 rrss 00000000"),
+    ("WATCH", "1110 0000 mmmmmmmm"),
+    ("ARM", "1111 fppp egqqq 000"),
+)
+FORMATS = {op: bits.replace(" ", "") for op, bits in ROWS}
+CONDITIONS = ("AL EQ NE TXDATA TXEMPTY RXSPACE RXFULL - " +
+              " ".join(f"{v}{p}" for v in ("LO", "HI") for p in range(8)) +
+              " BUSY PASS EARLY LATE MISS").split()
+
+
+def encode(op, args, labels, size):
+    """Fill bit fields from the normative table. Reject truncation."""
+    def target(arg):
+        a = labels[arg] if arg in labels else int(arg, 0)
+        if not 0 <= a < size:
+            raise ValueError(f"target outside image: {arg}")
+        return a
+
+    def reg(arg):
+        return ["O", "I", "X", "Y"].index(arg)
+
+    def num(arg):
+        return int(arg, 0)
+
+    f = {}
+    if op in ("HALT", "PULL", "PUSH", "IRQ", "RET"):
+        if args:
+            raise ValueError(f"unexpected operands: {args}")
+    elif op in ("SET", "DIR"):
+        mask, bit = args
+        f.update(m=num(mask), v=num(bit))
+    elif op in ("IN", "OUT"):
+        pin, order = args
+        f.update(p=num(pin), b=["MSB", "LSB"].index(order))
+    elif op in ("DELAY", "WATCH", "CAP", "CALL"):
+        (a,) = args
+        if op == "DELAY":
+            f["d"] = num(a) - 1
+        elif op == "WATCH":
+            f["m"] = num(a)
+        elif op == "CAP":
+            f["k"] = num(a)
+            if not f["k"]:
+                raise ValueError("zero CAP tag")
+        else:
+            f["a"] = target(a)
+    elif op == "WAIT":
+        pin, sense = args
+        f.update(p=num(pin), s=["LOW", "HIGH", "RISE", "FALL"].index(sense))
+    elif op == "JMP":
+        cond, dest = args
+        if cond == "-":
+            raise ValueError("reserved condition")
+        f.update(c=CONDITIONS.index(cond), a=target(dest))
+    elif op in ("LDI", "CMP", "LOOP", "MOV"):
+        dst, src = args
+        if op == "LOOP":
+            f.update(y=["X", "Y"].index(dst), a=target(src))
+        elif op == "MOV":
+            f.update(r=reg(dst), s=reg(src))
+        else:
+            f.update(r=reg(dst), k=num(src))
+    elif op == "ARM":
+        pin, edge, *qual = args
+        q, g = map(num, qual) if qual else (0, 0)
+        f.update(p=num(pin), f=["RISE", "FALL"].index(edge), e=int(bool(qual)), q=q, g=g)
+    else:
+        raise ValueError(f"unknown opcode {op}")
+
+    bits = FORMATS[op]
+    for key, value in f.items():
+        width = bits.count(key)
+        if not width or not 0 <= value < 1 << width:
+            raise ValueError(f"{op} field {key} out of range: {value}")
+        bits = bits.replace(key * width, f"{value:0{width}b}")
+    return int(bits, 2)
+
+
+def assemble(src):
+    labels, lines = {}, []
+    for line in src.splitlines():
+        line = line.split("#")[0].strip()
+        if ":" in line:
+            label, line = (s.strip() for s in line.split(":", 1))
+            if not re.fullmatch(r"[A-Za-z_]\w*", label) or label in labels:
+                raise ValueError(f"bad or duplicate label {label}")
+            labels[label] = len(lines)
+        if line:
+            lines.append(line)
+    if not 1 <= len(lines) <= 128:
+        raise ValueError("image must contain 1 to 128 words")
+    result = []
+    for line in lines:
+        op, *rest = line.split(maxsplit=1)
+        args = [a.strip() for a in rest[0].split(",")] if rest else []
+        result.append(encode(op, args, labels, len(lines)))
+    return result
+
+
+def decode_table():
+    """Check bit-template overlap, reserved fields and independent decode counts."""
+    assert len(FORMATS) == len(ROWS) == 20, ROWS
+    table = [None] * 65536
+    for op, bits in FORMATS.items():
+        assert len(bits) == 16, (op, bits)
+        mask = int("".join("1" if b.isdigit() else "0" for b in bits), 2)
+        value = int("".join("1" if b == "1" else "0" for b in bits), 2)
+        for w in range(65536):
+            if (w & mask) != value:
+                continue
+            if op == "JMP" and ((w >> 7) & 31) in (7, 29, 30, 31):
+                continue
+            if op == "CAP" and (w & 255) == 0:
+                continue
+            if op == "ARM" and not (w & 128) and (w & 120):
+                continue
+            assert table[w] is None, f"overlapping formats at {w:04X}"
+            table[w] = op
+    expected = dict(HALT=1, PULL=1, PUSH=1, IRQ=1, RET=1, SET=512, DIR=512,
+                    OUT=16, IN=16, DELAY=4096, WAIT=32, JMP=28*128,
+                    LDI=1024, LOOP=256, CMP=1024, CAP=255, CALL=128,
+                    MOV=16, WATCH=256, ARM=16*17)
+    assert Counter(w for w in table if w) == expected
+    return table
+
+
+DECODE = decode_table()
+
+
+def bit(val, p):
+    return (val >> p) & 1
+
+
+class Engine:
+    """One step per rising edge. No host accesses between start and stop."""
+    def __init__(self, words, *, tx=(), allow=0, od=255, window=(1, 65535, 65535),
+                 limit=65535, initial=255):
+        lo, hi, end = window
+        if not (1 <= lo <= hi <= end <= 65535 and 1 <= limit <= 65535
+                and 1 <= len(words) <= 128 and len(tx) <= 8):
+            raise ValueError("invalid run configuration")
+        self.words, self.tx, self.rx = words, list(tx), []
+        self.allow, self.od, self.window, self.limit = allow, od, window, limit
+        self.prev, self.reg = initial, [0] * 4
+        self.pc = self.t = self.p = self.d = self.watch = self.hold = self.failed = 0
+        self.z = self.user = self.ovf = False
+        self.link = self.stop = self.arm = None
+        self.result, self.dt, self.sample, self.trace = "IDLE", 0, 0, []
+
+    @property
+    def oe(self):
+        return 0 if self.stop else self.allow & self.d & ~(self.od & self.p)
+
+    def finish(self, cause):
+        self.stop = cause
+        if self.result == "BUSY":
+            self.result = "CANCEL"
+
+    def condition(self, c, s):
+        if c <= 6:
+            return [True, self.z, not self.z, bool(self.tx), not self.tx,
+                    len(self.rx) < 8, len(self.rx) == 8][c]
+        if c < 24:
+            return bit(s, c % 8) == int(c >= 16)
+        return self.result == CONDITIONS[c]
+
+    def observe(self, s, tag, watch):
+        if tag or ((s ^ self.prev) & watch):
+            if len(self.trace) == 8:
+                self.ovf = True
+            else:
+                self.trace.append((self.t & 0xFFFFFF, s, tag))
+        if self.result != "BUSY":
+            return
+        start, word = self.arm
+        age = self.t - start
+        if age == 0:
+            return
+        lo, hi, end = self.window
+        pin = (word >> 8) & 7
+        qualified = not bit(word, 7) or bit(s, (word >> 3) & 7) == bit(word, 6)
+        if qualified and bit(s ^ self.prev, pin) and bit(s, pin) != bit(word, 11):
+            self.result = "EARLY" if age < lo else "PASS" if age <= hi else "LATE"
+        elif age == end:
+            self.result = "MISS"
+        else:
+            return
+        self.dt, self.sample = age, s
+
+    def tick(self, s):
+        assert self.stop is None
+        if self.pc >= len(self.words):
+            return self.finish("FETCH_OOB")
+        w = self.words[self.pc]
+        op = DECODE[w]
+        pin, reg, v, k, addr = (w >> 8) & 7, (w >> 10) & 3, bit(w, 11), w & 255, w & 127
+        nxt, tag, watch = self.pc + 1, 0, self.watch
+        if self.hold:
+            self.hold -= 1
+            if self.hold:
+                nxt = self.pc
+        elif op is None:
+            return self.finish("ILLEGAL")
+        elif op == "HALT":
+            self.observe(s, 0, watch)
+            return self.finish("HALT")
+        elif op == "PULL":
+            if not self.tx:
+                return self.finish("TX_EMPTY")
+            self.reg[0] = self.tx.pop(0)
+        elif op == "PUSH":
+            if len(self.rx) == 8:
+                return self.finish("RX_FULL")
+            self.rx.append(self.reg[1])
+            self.reg[1] = 0
+        elif op == "IRQ":
+            self.user = True
+        elif op == "RET":
+            if self.link is None:
+                return self.finish("LINK_ERR")
+            nxt, self.link = self.link, None
+        elif op == "SET":
+            self.p = (self.p & ~k) | (k if v else 0)
+        elif op == "DIR":
+            self.d = (self.d & ~k) | (k if v else 0)
+        elif op == "OUT":
+            out = self.reg[0]
+            self.p = (self.p & ~(1 << pin)) | (bit(out, 0 if v else 7) << pin)
+            self.reg[0] = out >> 1 if v else (out << 1) & 255
+        elif op == "IN":
+            i, b = self.reg[1], bit(s, pin)
+            self.reg[1] = (i >> 1) | (b << 7) if v else (2*i + b) & 255
+        elif op == "DELAY":
+            self.hold = w & 4095
+            if self.hold:
+                nxt = self.pc
+        elif op == "WAIT":
+            p = (w >> 7) & 7
+            a, b = bit(self.prev, p), bit(s, p)
+            if [not b, b, b > a, b < a][reg]:
+                self.failed = 0
+            else:
+                self.failed += 1
+                if self.failed == self.limit:
+                    return self.finish("WAIT_TIMEOUT")
+                nxt = self.pc
+        elif op == "JMP":
+            if self.condition((w >> 7) & 31, s):
+                nxt = addr
+        elif op == "LDI":
+            self.reg[reg] = k
+        elif op == "LOOP":
+            self.reg[2+v] = (self.reg[2+v] - 1) & 255
+            if self.reg[2+v]:
+                nxt = addr
+        elif op == "CMP":
+            self.z = self.reg[reg] == k
+        elif op == "CAP":
+            tag = k
+        elif op == "CALL":
+            if self.link is not None:
+                return self.finish("LINK_ERR")
+            self.link, nxt = nxt, addr
+        elif op == "MOV":
+            self.reg[reg] = self.reg[(w >> 8) & 3]
+        elif op == "WATCH":
+            self.watch = k
+        elif op == "ARM":
+            if self.result == "BUSY":
+                return self.finish("ARM_BUSY")
+            self.arm, self.result, self.dt, self.sample = (self.t, w), "BUSY", 0, 0
+        else:
+            raise AssertionError(op)
+        self.observe(s, tag, watch)
+        self.pc, self.prev, self.t = nxt, s, self.t + 1
+
+
+def run(code, sample=lambda e: 255, **options):
+    engine = Engine(assemble(code) if isinstance(code, str) else code, **options)
+    while engine.stop is None:
+        if engine.t > 100_000:
+            raise AssertionError(f"unexpected hang at word {engine.pc}")
+        engine.tick(sample(engine))
+    assert engine.oe == 0
+    return engine
+
+
+def check_contract():
+    expected = [0x1803, 0x3800, 0x5000, 0x5FFF, 0x6880, 0x8808, 0x9007, 0xF8C8]
+    assert assemble("SET 0x03,1\nOUT 0,LSB\nDELAY 1\nDELAY 4096\nWAIT 1,RISE\n"
+                    "LDI X,8\nLOOP X,7\nARM 0,FALL,1,1") == expected
+    # Known UART image used by the Tiny Tapeout board test.
+    assert assemble(PROGRAMS["uart_tx"]) == [
+        0x1801, 0x2801, 0x0001, 0x8808, 0x5157, 0x1001, 0x5159,
+        0x3800, 0x5158, 0x9007, 0x1801, 0x5159, 0x0000,
+    ]
+    for bad in ("DELAY 0", "DELAY 4097", "HALT\n"*129, "CAP 0", "WAIT 8,LOW",
+                "JMP AL,1", "CALL missing", "a: HALT\na: HALT", "DIR 256,1",
+                "ARM 0,FALL,3,2", "LDI X,256", "LOOP I,0", "JMP -,0"):
+        try:
+            assemble(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+    for bad in (0x0005, 0x1101, 0xB000, 0xF008, 0xFFFF):
+        assert run([bad]).stop == "ILLEGAL"
+    for code, cause in [
+        ("PULL", "TX_EMPTY"), ("PUSH\n"*9, "RX_FULL"), ("RET", "LINK_ERR"),
+        ("CALL 0", "LINK_ERR"), ("ARM 1,RISE\nARM 2,RISE", "ARM_BUSY"),
+        ("WAIT 4,LOW", "WAIT_TIMEOUT"), ("DELAY 1\n"*128, "FETCH_OOB"),
+    ]:
+        e = run(code, limit=4)
+        assert e.stop == cause, (code, e.stop)
+    assert e.pc == 128
+    assert run("WAIT 4,LOW\nHALT", lambda e: int(e.t < 3) << 4, limit=4).t == 4
+    assert run("WAIT 4,LOW", limit=4).t == 3
+    assert run("ARM 0,FALL\nHALT").result == "CANCEL"
+    assert run("LDI X,31\nMOV I,X\nPUSH\nHALT").rx == [31]
+    assert run("LDI Y,0\nLOOP Y,1\nHALT").t == 257
+    assert run("DELAY 4096\nHALT").t == 4096
+    assert run("WATCH 1\nCAP 9\nHALT", lambda e: int(e.t != 1)).trace == [(1, 0, 9), (2, 1, 0)]
+    # Input pin 0 chatters during a long hold. First qualified rise on pin 1 wins.
+    for watch in (0, 1):
+        e = run(f"WATCH {watch}\nARM 1,RISE\nDELAY 30\nHALT",
+                lambda e: (e.t & 1) | (int(e.t in (14, 23)) << 1), window=(13, 13, 25))
+        assert (e.result, e.dt, e.t, e.ovf) == ("PASS", 13, 32, bool(watch))
+        assert len(e.trace) == watch * 8
+    # Independent bit-level truth table for every combination of drive inputs.
+    for state in range(16):
+        allow, od, direction, val = (bit(state, j) for j in range(4))
+        e = Engine([0], allow=allow, od=od)
+        e.p, e.d = val, direction
+        assert e.oe == int(allow and direction and (not od or not val))
+        assert not (e.oe and od and val)
+        e.tick(0)
+        assert e.oe == 0
+
+
+def check_uart():
+    tx = assemble(PROGRAMS["uart_tx"])
+    rx = assemble(PROGRAMS["uart_rx"])
+    for data in (0, 1, 0x55, 0xA6, 0xFE, 0xFF):
+        bits = [0] + [bit(data, i) for i in range(8)] + [1]
+        e = Engine(tx, allow=1, od=0, tx=[data])
+        while not e.stop:
+            t = e.t
+            assert t <= 3818
+            e.tick(255)
+            assert e.oe == int(1 <= t < 3818)
+            assert e.p == (1 if t < 348 or t >= 3818 else bits[(t-348)//347])
+        assert (e.t, e.stop) == (3818, "HALT")
+        for period in (341, 347, 353):
+            def peer(e):
+                n = (e.t - 10) // period
+                return 2 * (bits[n] if 0 <= n < 10 else 1)
+            e = run(rx, peer)
+            assert (e.rx, e.user, e.stop) == ([data], False, "HALT")
+    for duration in (30, 3500):
+        e = run(rx, lambda e: 2 * int(not 10 <= e.t < 10 + duration))
+        assert e.user and not e.rx and e.trace[-1][-1] == 0xE1
+
+
+def check_spi():
+    for mode in range(4):
+        polarity, phase = divmod(mode, 2)
+        for lsb in range(2):
+            code = PROGRAMS[f"spi{phase}"]
+            if polarity:
+                code = re.sub(r"SET 0x01,([01])", lambda m: f"SET 0x01,{1-int(m[1])}", code)
+            if lsb:
+                code = code.replace("MSB", "LSB")
+            e = Engine(assemble(code), allow=7, od=0, tx=[0xA6])
+            first = 35 if phase == 0 else 25
+            sample0 = first + 20 * phase
+            edges, sent = [], []
+            last = polarity
+            while not e.stop:
+                t = e.t
+                assert t < 500
+                # Peer sets the next data bit half a period before each sample.
+                i = min(7, max(0, (t-2-sample0+20)//40))
+                e.tick(bit(0x9B, i if lsb else 7-i) << 3)
+                if e.oe:
+                    assert e.oe == 7
+                    if bit(e.p, 0) != last:
+                        assert not bit(e.p, 2)
+                        edges.append(t)
+                        last = bit(e.p, 0)
+                        if last == (polarity ^ 1 ^ phase):
+                            sent.append(bit(e.p, 1))
+            assert edges == [first + i*20 for i in range(16)], (mode, edges)
+            assert sent == [bit(0xA6, i if lsb else 7-i) for i in range(8)]
+            assert e.stop == "HALT" and e.rx == [0x9B]
+
+
+def check_read(stretch=0, nack=False, stuck=False, vectors=None):
+    """Resolve an open-drain bus. A small external peer responds by wire position."""
+    e = Engine(assemble(PROGRAMS["i2c_read"]), allow=3, od=3, limit=2000)
+    bus = 1 if stuck else 3
+    pipe, peer_low = [bus, bus], False
+    parts, stop_count, remaining = [], 0, stretch
+    while not e.stop:
+        assert e.t < 50000
+        # The pad value preceding this edge arrives at the core two clocks later.
+        pipe.append(bus)
+        e.tick(pipe.pop(0))
+        assert not (e.oe & e.p)
+        before = bus
+        held = stuck
+        # Stretch a low phase when the controller would otherwise release SCL.
+        if (len(parts) == 1 and len(parts[0]) == 5 and not (before & 2)
+                and not (e.oe & 2) and remaining):
+            remaining -= 1
+            held = True
+        bus = 3 & ~(e.oe | int(peer_low) | (int(held) << 1))
+        if (before, bus) == (3, 2):
+            parts.append([])
+        if (before, bus) == (2, 3):
+            stop_count += 1
+        if parts and (before & 2) and not (bus & 2):
+            bits = parts[-1]
+            n = len(bits)
+            peer_low = not nack and (n == 8 or (len(parts) == 1 and n == 17))
+            if len(parts) == 2 and 9 <= n < 17:
+                peer_low = not bit(0xE5, 16-n)
+            bus = (bus & 2) | int(not (e.oe & 1 or peer_low))
+        if parts and not (before & 2) and (bus & 2):
+            parts[-1].append(str(bus & 1))
+        if vectors is not None:
+            vectors.append(f"{e.oe:02b}{bus:02b}")
+    if stuck:
+        assert e.stop == "WAIT_TIMEOUT" and not e.rx and e.pc == 2
+    else:
+        assert (e.stop, stop_count, bus) == ("HALT", 1, 3)
+        # Each segment includes one last SCL rise for constructing START or STOP.
+        observed = ["".join(bits) for bits in parts]
+        if nack:
+            assert observed == ["10100110" + "1" + "0"], observed
+            assert not e.rx and e.user and e.trace[0][2] == 0xE0
+        else:
+            assert observed == ["10100110" + "0" + "00000000" + "0" + "1",
+                                "10100111" + "0" + "11100101" + "1" + "0"], observed
+            assert not e.user and e.rx == [0xE5] and not remaining
+    return e.t
+
+
+def check_sensor_model(model):
+    """Independently replay the controller's OE waveform into a user-supplied peer."""
+    model = model.resolve(strict=True)
+    with TemporaryDirectory() as tmp:
+        for nack in (False, True):
+            vectors = []
+            check_read(nack=nack, vectors=vectors)
+            Path(tmp, "vectors.mem").write_text("\n".join(vectors)+"\n", encoding="ascii")
+            bench = f"""
+`timescale 1ns/1ps
+module replay;
+  tri1 sda, scl;
+  wire drdy;
+  reg [1:0] oe = 0;
+  reg [3:0] vectors [0:{len(vectors)-1}];
+  integer i;
+  assign sda = oe[0] ? 1'b0 : 1'bz;
+  assign scl = oe[1] ? 1'b0 : 1'bz;
+  adxl345_i2c_model peer(.sda(sda), .scl(scl), .drdy(drdy));
+  initial begin
+    $readmemb("vectors.mem", vectors);
+    #10;
+    peer.nack_address = {int(nack)};
+    for (i=0; i<{len(vectors)}; i=i+1) begin
+      oe = vectors[i][3:2];
+      #1;
+      if ({{scl, sda}} !== vectors[i][1:0]) $fatal(1, "Wire mismatch at cycle %d", i);
+      #24;
+    end
+    if (peer.protocol_error || peer.starts != {1 if nack else 2} || peer.stops != 1)
+      $fatal(1, "Unexpected bus framing");
+    $display("PASS: external ADXL345 peer, nack={int(nack)}, {len(vectors)} wire samples");
+    $finish;
+  end
+endmodule
+"""
+            Path(tmp, "replay.sv").write_text(bench, encoding="ascii")
+            subprocess.run(["iverilog", "-g2012", "-s", "replay", "-o", "peer.vvp",
+                            str(model), "replay.sv"], cwd=tmp, check=True, timeout=30)
+            subprocess.run(["vvp", "peer.vvp"], cwd=tmp, check=True, timeout=30)
+
+
+def address_probe(events, start, address):
+    # Inputs at the synchronized-sample boundary. Both wires idle high.
+    events[start] = 2
+    fall = start + 200
+    for i in range(8):
+        data = bit(address, 7-i)
+        events[fall] = data
+        events[fall+200] = data | 2
+        fall += 400
+    events[fall] = 1                  # release SDA for ACK
+    events[fall+200] = 3
+    events[fall+400] = 1
+    events[fall+450] = 0
+    events[fall+600] = 2
+    events[fall+800] = 3              # STOP
+    return fall+200, fall+800
+
+
+def check_retry(words, age, result, address=0xA6, glitch=False):
+    events = {}
+    ack1, stop = address_probe(events, 20, 0xA6)
+    origin = stop + 1
+    if glitch:
+        events.update({origin+20: 1, origin+30: 0, origin+40: 1, origin+50: 3})
+    ack2 = None
+    if age is not None:
+        ack2, _ = address_probe(events, origin + age, address)
+    e = Engine(words, allow=5, od=3, window=(200, 800, 1200))
+    marker, drives, peer = [], [], 3
+    # Continue externally after a HALT, so missing ACKs are visible at the peer.
+    for t in range(max(origin + 1300, (ack2 or 0) + 500)):
+        peer = events.get(t, peer)
+        if not e.stop:
+            e.tick(peer & ~e.oe)
+        if e.oe & e.p & 4:
+            marker.append(t)
+        assert not (e.oe & 2 or e.oe & e.p & 1)
+        if e.oe & 1:
+            drives.append(t)
+    accept = result == "PASS" and address == 0xA6
+    assert ack1 not in drives and (ack2 in drives) == accept
+    assert bool(drives) == accept
+    if accept:
+        assert all(ack2-200 < t <= ack2+201 for t in drives)
+        assert all(t in drives for t in range(ack2, ack2+200))
+    assert marker == list(range(origin+1, origin+241))
+    assert e.stop == "HALT" and e.arm[0] == origin
+    assert (e.result, e.dt) == (result, 1200 if result == "MISS" else age)
+    assert e.user != accept and e.rx == [0xA6] * (1 + accept)
+    assert [tag for _, _, tag in e.trace] == [0x11, 0x13 if accept else 0xE2]
+
+
+def check_pulses():
+    for width in (2, 19, 20, 21, 29, 30, 31, 61, 62):
+        e = run(PROGRAMS["pulse"], lambda e: int(10 <= e.t < 10+width) << 4,
+                initial=0, window=(19, 29, 60))
+        assert e.stop == "HALT" and e.rx == [int(20 <= width <= 30)]
+        assert e.trace[:2] == [(10, 16, 0), (10 + width, 0, 0)]
+        assert (e.trace[-1][-1] == 0x31) == (20 <= width <= 30)
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("Run without -O to enable checks.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adxl-model", type=Path, help="optional adxl345_i2c_model.sv for Icarus replay")
+    parser.add_argument("--sweep", action="store_true", help="exercise every retry age from 1 through END+1")
+    args = parser.parse_args()
+    check_contract()
+    reserved = DECODE.count(None)
+    print(f"PASS: {65536-reserved:,} legal words, {reserved:,} reserved, no overlaps")
+    for name, src in PROGRAMS.items():
+        n = len(assemble(src))
+        print(f"  {name:10} {n:3}/128 words  {n*2:3} bytes")
+    check_uart()
+    check_spi()
+    print("PASS: UART TX/RX, framing errors, SPI modes 0-3 in both bit orders")
+    normal, stretched = check_read(), check_read(stretch=720)
+    assert stretched - normal == 720
+    check_read(nack=True)
+    check_read(stuck=True)
+    print(f"PASS: I2C read ID, HALT at T={normal}, stretch +720, NACK, stuck SCL")
+    words = assemble(PROGRAMS["retry"])
+    digest = sha256(b"".join(w.to_bytes(2, "little") for w in words)).hexdigest()
+    print("Retry binary SHA-256:", digest)
+    for age, classification in [(199, "EARLY"), (200, "PASS"), (201, "PASS"),
+                                (799, "PASS"), (800, "PASS"), (801, "LATE"),
+                                (1199, "LATE"), (1200, "LATE"), (1201, "MISS"),
+                                (None, "MISS")]:
+        check_retry(words, age, classification)
+    check_retry(words, 200, "PASS", address=0xA8)
+    check_retry(words, 200, "PASS", glitch=True)
+    print("PASS: 12 retry cases, same image, 240-clock marker, ACK policy checked on pins")
+    if args.sweep:
+        totals = Counter()
+        for age in range(1, 1202):
+            expected = ("EARLY" if age < 200 else "PASS" if age <= 800
+                        else "LATE" if age <= 1200 else "MISS")
+            check_retry(words, age, expected)
+            totals[expected] += 1
+        assert totals == {"EARLY": 199, "PASS": 601, "LATE": 400, "MISS": 1}
+        print("PASS: exhaustive digital retry sweep at ages 1..1201", dict(totals))
+    check_pulses()
+    print("PASS: pulse classifier, trace overflow, branch, fault and timing checks")
+    if args.adxl_model:
+        check_sensor_model(args.adxl_model)
+
+
+if __name__ == "__main__":
+    main()
