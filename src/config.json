@@ -11,9 +11,12 @@
 
   "//": "Here are some of the variables you may want to change:",
 
-  "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
-  "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "//": "Spread the program memory and leave routing space for its read muxes.",
+  "PL_TARGET_DENSITY_PCT": 36,
+
+  "//": "Rebuild synthesis buffer trees after placement and split long nets at 350 um.",
+  "DESIGN_REPAIR_REMOVE_BUFFERS": true,
+  "DESIGN_REPAIR_MAX_WIRE_LENGTH": 350,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
