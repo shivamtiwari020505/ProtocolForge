@@ -9,6 +9,7 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from check_isa import PROGRAMS, assemble
 from protocolforge import ProtocolForge
+from profile_checks import check_profiles
 
 
 async def edge(dut):
@@ -79,3 +80,4 @@ async def loader_uart_and_checker(dut):
     report = await h.wait()
     assert report["cause"] == 1 and report["result"] == 3
     assert report["age"] == 300 and report["rx"] == bytes([1])
+    await check_profiles(dut, h)

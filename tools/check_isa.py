@@ -5,147 +5,22 @@ fixture explicitly models the two sampling clocks. No host link or physical timi
 """
 import argparse
 from collections import Counter
-from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
 
+if __package__:
+    from .pfasm import CONDITIONS, FORMATS, ROWS, assemble, encode
+    from .pf_profiles import profile
+else:
+    from pfasm import CONDITIONS, FORMATS, ROWS, assemble, encode
+    from pf_profiles import profile
+
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 PROGRAMS = {path.stem: path.read_text(encoding="utf-8")
             for path in sorted(EXAMPLES.glob("*.pfasm"))}
-
-# Instruction templates from bit 15 to bit 0. Letters mark operand fields.
-ROWS = (
-    ("HALT", "0000 0000 0000 0000"),
-    ("PULL", "0000 0000 0000 0001"),
-    ("PUSH", "0000 0000 0000 0010"),
-    ("IRQ", "0000 0000 0000 0011"),
-    ("RET", "0000 0000 0000 0100"),
-    ("SET", "0001 v000 mmmmmmmm"),
-    ("DIR", "0010 v000 mmmmmmmm"),
-    ("OUT", "0011 bppp 00000000"),
-    ("IN", "0100 bppp 00000000"),
-    ("DELAY", "0101 dddddddddddd"),
-    ("WAIT", "0110 ssppp 0000000"),
-    ("JMP", "0111 ccccc aaaaaaa"),
-    ("LDI", "1000 rr00 kkkkkkkk"),
-    ("LOOP", "1001 y0000 aaaaaaa"),
-    ("CMP", "1010 rr00 kkkkkkkk"),
-    ("CAP", "1011 0000 kkkkkkkk"),
-    ("CALL", "1100 00000 aaaaaaa"),
-    ("MOV", "1101 rrss 00000000"),
-    ("WATCH", "1110 0000 mmmmmmmm"),
-    ("ARM", "1111 fppp egqqq 000"),
-)
-FORMATS = {op: bits.replace(" ", "") for op, bits in ROWS}
-CONDITIONS = ("AL EQ NE TXDATA TXEMPTY RXSPACE RXFULL - " +
-              " ".join(f"{v}{p}" for v in ("LO", "HI") for p in range(8)) +
-              " BUSY PASS EARLY LATE MISS").split()
-
-
-def encode(op, args, labels, size):
-    """Fill bit fields from the normative table. Reject truncation."""
-    def target(arg):
-        a = labels[arg] if arg in labels else int(arg, 0)
-        if not 0 <= a < size:
-            raise ValueError(f"target outside image: {arg}")
-        return a
-
-    def reg(arg):
-        return ["O", "I", "X", "Y"].index(arg)
-
-    def num(arg):
-        return int(arg, 0)
-
-    f = {}
-    if op in ("HALT", "PULL", "PUSH", "IRQ", "RET"):
-        if args:
-            raise ValueError(f"unexpected operands: {args}")
-    elif op in ("SET", "DIR"):
-        mask, bit = args
-        f.update(m=num(mask), v=num(bit))
-    elif op in ("IN", "OUT"):
-        pin, order = args
-        f.update(p=num(pin), b=["MSB", "LSB"].index(order))
-    elif op in ("DELAY", "WATCH", "CAP", "CALL"):
-        (a,) = args
-        if op == "DELAY":
-            f["d"] = num(a) - 1
-        elif op == "WATCH":
-            f["m"] = num(a)
-        elif op == "CAP":
-            f["k"] = num(a)
-            if not f["k"]:
-                raise ValueError("zero CAP tag")
-        else:
-            f["a"] = target(a)
-    elif op == "WAIT":
-        pin, sense = args
-        f.update(p=num(pin), s=["LOW", "HIGH", "RISE", "FALL"].index(sense))
-    elif op == "JMP":
-        cond, dest = args
-        if cond == "-":
-            raise ValueError("reserved condition")
-        f.update(c=CONDITIONS.index(cond), a=target(dest))
-    elif op in ("LDI", "CMP", "LOOP", "MOV"):
-        dst, src = args
-        if op == "LOOP":
-            f.update(y=["X", "Y"].index(dst), a=target(src))
-        elif op == "MOV":
-            f.update(r=reg(dst), s=reg(src))
-        else:
-            f.update(r=reg(dst), k=num(src))
-    elif op == "ARM":
-        pin, edge, *qual = args
-        q, g = map(num, qual) if qual else (0, 0)
-        f.update(p=num(pin), f=["RISE", "FALL"].index(edge), e=int(bool(qual)), q=q, g=g)
-    else:
-        raise ValueError(f"unknown opcode {op}")
-
-    bits = FORMATS[op]
-    for key, value in f.items():
-        width = bits.count(key)
-        if not width or not 0 <= value < 1 << width:
-            raise ValueError(f"{op} field {key} out of range: {value}")
-        bits = bits.replace(key * width, f"{value:0{width}b}")
-    return int(bits, 2)
-
-
-def assemble(src, *, clock_mhz=40):
-    """DELAY_US emits one DELAY. Numeric DELAY operands always count clocks."""
-    if type(clock_mhz) is not int or clock_mhz <= 0:
-        raise ValueError("clock_mhz must be a positive integer")
-    labels, lines = {}, []
-    for line in src.splitlines():
-        line = line.split("#")[0].strip()
-        if ":" in line:
-            label, line = (s.strip() for s in line.split(":", 1))
-            if not re.fullmatch(r"[A-Za-z_]\w*", label) or label in labels:
-                raise ValueError(f"bad or duplicate label {label}")
-            labels[label] = len(lines)
-        if line:
-            lines.append(line)
-    if not 1 <= len(lines) <= 128:
-        raise ValueError("image must contain 1 to 128 words")
-    result = []
-    for line in lines:
-        op, *rest = line.split(maxsplit=1)
-        args = [a.strip() for a in rest[0].split(",")] if rest else []
-        if op == "DELAY_US":
-            if len(args) not in (1, 2):
-                raise ValueError("expected DELAY_US microseconds[,overhead_clocks]")
-            overhead = int(args[1], 0) if len(args) == 2 else 0
-            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", args[0]):
-                raise ValueError("DELAY_US expects a decimal duration in microseconds")
-            # Round to the nearest clock before compensating instruction overhead.
-            cycles = int(Fraction(args[0]) * clock_mhz + Fraction(1, 2)) - overhead
-            if overhead < 0 or not 1 <= cycles <= 4096:
-                raise ValueError(f"{line} must yield 1..4096 clocks with nonnegative overhead")
-            op, args = "DELAY", [str(cycles)]
-        result.append(encode(op, args, labels, len(lines)))
-    return result
 
 
 def decode_table():
@@ -450,6 +325,62 @@ def check_spi():
             assert e.stop == "HALT" and e.rx == [0x9B]
 
 
+def check_profiles():
+    def words(config):
+        data = config["image"]
+        return [lo | (hi << 8) for lo, hi in zip(data[::2], data[1::2])]
+
+    for mhz in (40, 60):
+        clock = mhz * 1_000_000
+        for name, example in (("JTAG", "jtag_idcode"), ("PS/2", "ps2_rx"),
+                              ("1-Wire", "onewire_rom"), ("RETRY", "retry"), ("PULSE", "pulse")):
+            assert words(profile(name, clock_mhz=mhz)) == assemble(PROGRAMS[example], clock_mhz=mhz)
+        # A slow UART bit spans more than one DELAY word.
+        period = (clock + 4800)//9600
+        frame = [0] + [bit(0x96, i) for i in range(8)] + [1]
+        config = profile("UART", clock_mhz=mhz, baudrate=9600, direction="rx", pins=(7,))
+
+        def peer(e):
+            n = (e.t - 10)//period
+            return (frame[n] if 0 <= n < 10 else 1) << 7
+
+        e = run(words(config), peer)
+        assert e.stop == "HALT" and e.rx == [0x96] and not e.user
+        for half in (10, mhz//2):
+            for mode in range(4):
+                for lsb in (False, True):
+                    config = profile("SPI", clock_mhz=mhz, frequency=clock//(2*half),
+                                     mode=mode, lsb_first=lsb)
+                    for n in range(1, 9):
+                        tx = b"\x96\x01\x3c\x00\x80\xa5\xff\x72"[:n]
+                        e = Engine(words(config), allow=config["allow"], od=config["od"], tx=tx)
+                        idle, phase = divmod(mode, 2)
+                        start = None
+                        sent = []
+                        # Loop MOSI back into MISO and check CS and every SCK level.
+                        while not e.stop:
+                            t = e.t
+                            assert t < (16*n+4)*half
+                            e.tick(bit(e.p, 1) << 3)
+                            if not e.oe:
+                                assert start is None or t-start == (16*n+2)*half
+                                continue
+                            assert e.oe == 7
+                            if start is None:
+                                if bit(e.p, 2):
+                                    assert bit(e.p, 0) == idle
+                                    continue
+                                start = t
+                            delta = t-start
+                            assert bit(e.p, 2) == int(delta >= (16*n+1)*half)
+                            edges = min(delta//half, 16*n)
+                            assert bit(e.p, 0) == (idle ^ (edges & 1))
+                            if 0 < delta <= 16*n*half and delta % (2*half) == (1-phase)*half:
+                                sent.append(bit(e.p, 1))
+                        assert sent == [bit(b, i if lsb else 7-i) for b in tx for i in range(8)]
+                        assert e.stop == "HALT" and bytes(e.rx) == tx and not e.tx
+
+
 def check_read(stretch=0, nack=False, stuck=False, vectors=None):
     """Resolve an open-drain bus. A small external peer responds by wire position."""
     e = Engine(assemble(PROGRAMS["i2c_read"]), allow=3, od=3, limit=2000)
@@ -620,6 +551,8 @@ def main():
     check_uart()
     check_spi()
     print("PASS: UART TX/RX, framing errors, SPI modes 0-3 in both bit orders")
+    check_profiles()
+    print("PASS: runtime profiles at 40/60 MHz, 9600 baud RX and 256 SPI timing cases")
     normal, stretched = check_read(), check_read(stretch=720)
     assert stretched - normal == 720
     check_read(nack=True)

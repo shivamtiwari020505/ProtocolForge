@@ -1,0 +1,198 @@
+"""Pin-level checks for the public driver. Run without a reset between profiles."""
+import cocotb
+from cocotb.triggers import ClockCycles, FallingEdge
+
+
+async def spi_peer(dut, pins, mode, lsb, half, expected, reply):
+    sck, mosi, cs, miso = pins
+    idle, phase = divmod(mode, 2)
+    prev = idle
+    count = 0
+    last_edge = None
+    active = False
+    mask = (1 << sck) | (1 << mosi) | (1 << cs)
+
+    def wire_bit(data):
+        index = count % 8 if lsb else 7 - count % 8
+        return (data[count//8] >> index) & 1
+
+    for t in range(2000 + 18*len(expected)*half):
+        await FallingEdge(dut.clk)
+        oe, out = int(dut.uio_oe.value), int(dut.uio_out.value)
+        if not oe:
+            assert not active, "CS released before deassertion"
+            continue
+        assert oe == mask
+        now = (out >> sck) & 1
+        if out & (1 << cs):
+            assert now == idle
+            if active:
+                assert count == len(expected)*8 and t-last_edge == half
+                return
+            continue
+        if not active:
+            active, last_edge = True, t
+            assert now == idle
+            if not phase:
+                dut.uio_in.value = wire_bit(reply) << miso
+        if now != prev:
+            assert t-last_edge == half, (count, t-last_edge, half)
+            last_edge, prev = t, now
+            if (now != idle) != bool(phase):
+                assert count < len(expected)*8
+                assert (out >> mosi) & 1 == wire_bit(expected), (mode, count)
+                count += 1
+            elif count < len(reply)*8:
+                dut.uio_in.value = wire_bit(reply) << miso
+    raise AssertionError("SPI transfer never completed")
+
+
+async def uart_peer(dut, pin, data, period):
+    """Check every clock of consecutive 8N1 frames."""
+    for _ in range(2000):
+        await FallingEdge(dut.clk)
+        if int(dut.uio_oe.value) == 1 << pin:
+            break
+    else:
+        raise AssertionError("UART did not start")
+    for _ in range(period):
+        assert int(dut.uio_out.value) & (1 << pin)
+        await FallingEdge(dut.clk)
+    for byte in data:
+        for value in [0] + [(byte >> i) & 1 for i in range(8)] + [1]:
+            for _ in range(period):
+                assert int(dut.uio_oe.value) == 1 << pin
+                assert (int(dut.uio_out.value) >> pin) & 1 == value
+                await FallingEdge(dut.clk)
+    assert int(dut.uio_oe.value) == 0
+
+
+async def send_uart(dut, pin, data, period):
+    # Wait for the input program to start before driving the falling edge.
+    for _ in range(2000):
+        await FallingEdge(dut.clk)
+        if int(dut.uo_out.value) & 0x20:
+            break
+    else:
+        raise AssertionError("UART receiver did not start")
+    for value in [0] + [(data >> i) & 1 for i in range(8)] + [1]:
+        dut.uio_in.value = (255 & ~(1 << pin)) | (value << pin)
+        await ClockCycles(dut.clk, period, rising=False)
+
+
+async def i2c_peer(dut, pins, address, register, reply, nack=False):
+    """Resolve SDA/SCL pull-ups and check the transmitted address and register."""
+    sda, scl = pins
+    target_low = 0
+    prev = 3
+    parts = []
+    for _ in range(25000):
+        await FallingEdge(dut.clk)
+        oe = int(dut.uio_oe.value)
+        assert not oe & ~((1 << sda) | (1 << scl))
+        assert not oe & int(dut.uio_out.value)
+        clock = not (oe & (1 << scl))
+        if prev & 2 and not clock and parts:
+            n = len(parts[-1])
+            target_low = not nack and (n == 8 or (len(parts) == 1 and n == 17))
+            if len(parts) == 2 and 9 <= n < 17:
+                target_low = not (reply & (1 << (16-n)))
+        bus = 255 & ~(oe | (int(target_low) << sda))
+        dut.uio_in.value = bus
+        pair = (int(clock) << 1) | ((bus >> sda) & 1)
+        if (prev, pair) == (3, 2):
+            parts.append("")
+        if parts and not prev & 2 and clock:
+            parts[-1] += str(pair & 1)
+        if (prev, pair) == (2, 3):
+            if nack:
+                assert parts == [f"{address:07b}010"], parts
+            else:
+                # Include the final SCL rise for repeated START and STOP.
+                assert parts == [f"{address:07b}00{register:08b}01",
+                                 f"{address:07b}10{reply:08b}10"], parts
+            return
+        prev = pair
+    raise AssertionError("I2C STOP missing")
+
+
+async def check_profiles(dut, chip):
+    # No intervening reset, including after a failed transaction.
+    await chip.select("UART", baudrate=500000, pins=(6,))
+    tx = b"\x81\x3c"
+    peer = cocotb.start_soon(uart_peer(dut, 6, tx, 80))
+    assert await chip.exchange(tx) == b""
+    await peer
+
+    pins = (5, 7, 0, 4)
+    for mode in range(4):
+        lsb = bool(mode & 1)
+        info = await chip.select("SPI", pins=pins, frequency=1_000_000, mode=mode, lsb_first=lsb)
+        assert info["pins"] == pins and info["frequency"] == 1_000_000
+        tx = bytes.fromhex("4100000100000000")
+        rx = bytes.fromhex("800000004e414354")
+        peer = cocotb.start_soon(spi_peer(dut, pins, mode, lsb, 20, tx, rx))
+        if mode == 0:
+            assert await chip.tcan_read32(0) == 0x4e414354
+        else:
+            assert await chip.exchange(tx) == rx
+        await peer
+        assert int(dut.uio_oe.value) == 0
+
+    # Reject invalid requests before changing the loaded image or queues.
+    for request in (chip.exchange(b""), chip.exchange(bytes(9)),
+                    chip.select("SPI", pins=(1, 1, 2, 3)), chip.select("CAN_FD"),
+                    chip.select("USB"), chip.select("SPI", mode=4), chip.select("I2C", pins=(1, 8))):
+        try:
+            await request
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid request accepted")
+    assert chip.selected == "SPI" and await chip.read(15) == 0
+    peer = cocotb.start_soon(spi_peer(dut, pins, 3, True, 20, b"\x19", b"\xc2"))
+    assert await chip.exchange(b"\x19") == b"\xc2"
+    await peer
+
+    dut.uio_in.value = 255
+    pins = (4, 6)
+    await chip.select("I2C", pins=pins, frequency=400000)
+    for nack in (True, False):
+        peer = cocotb.start_soon(i2c_peer(dut, pins, 0x29, 0x8a, 0xb7, nack))
+        try:
+            data = await chip.i2c_read_register(0x29, 0x8a)
+        except OSError:
+            assert nack and chip.last_report["status"] & 8
+        else:
+            assert not nack and data == 0xb7
+        await peer
+    await chip.select("UART", direction="rx", pins=(2,))
+    await chip.start()
+    try:
+        await chip.select("SPI")
+    except RuntimeError:
+        assert chip.selected == "UART" and await chip.read(2) & 16
+    else:
+        raise AssertionError("profile switch interrupted an active receiver")
+    await chip.write(1, 3)
+    assert (await chip.wait())["cause"] == 2
+    peer = cocotb.start_soon(send_uart(dut, 2, 0xa6, 347))
+    assert await chip.exchange() == b"\xa6"
+    await peer
+
+    await chip.select("JTAG", pins=(7, 6, 4, 3))
+    assert await chip.read(9) == 0xd0 and await chip.read(10) == 0
+    assert await chip.exchange() == b"\xff"*4
+    await chip.select("PS/2", pins=(3, 2))
+    assert await chip.read(9) == 0 and await chip.read(10) == 255
+    await chip.select("RETRY", pins=(7, 0, 1))
+    assert await chip.read(9) == 0x82 and await chip.read(10) == 0x81
+    await chip.select("PULSE", pins=(1,))
+    assert await chip.read(9) == 0 and await chip.read(18) == 19
+    await chip.select("1-Wire", pins=(7,))
+    assert await chip.read(9) == 128 and await chip.read(10) == 128
+    assert await chip.read(18) | ((await chip.read(19)) << 8) == 599
+    assert int(dut.uio_oe.value) == 0
+    await chip.write(9, 0)
+    assert chip.selected is None
+    dut._log.info("PASS live selection of six protocols, TCAN4550 mock, I2C recovery and busy guard")

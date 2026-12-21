@@ -14,10 +14,17 @@ class ProtocolForge:
     ends together after a timeout or deselection.
     """
 
-    def __init__(self, io, tick=_board_tick):
+    def __init__(self, io, tick=_board_tick, *, clock_mhz=40):
         self.io = io
         self.tick = tick
         self.req = 0
+        self.clock_mhz = clock_mhz
+        self._profile = None
+        self.last_report = None
+
+    @property
+    def selected(self):
+        return self._profile["name"] if self._profile else None
 
     async def _transfer(self, payload):
         if self.req is None:
@@ -44,6 +51,10 @@ class ProtocolForge:
         await self._transfer(address)
         await self._transfer(0x20 | (value & 15))
         await self._transfer(0x40 | (value >> 4))
+        # Raw image or drive-mask edits invalidate high-level assumptions.
+        if (address == 1 and value == 1) or address in (6, 7, 9, 10):
+            self._profile = None
+            self.last_report = None
 
     async def read(self, address):
         if not 0 <= address < 32:
@@ -84,6 +95,86 @@ class ProtocolForge:
 
     async def start(self):
         await self.write(1, 2)
+
+    async def select(self, protocol, **options):
+        """Replace a stopped image, verify it and return the effective settings."""
+        # Binary-only users still need just protocolforge.py on the board.
+        if "." in __name__:
+            from .pf_profiles import profile
+        else:
+            from pf_profiles import profile
+        config = profile(protocol, clock_mhz=self.clock_mhz, **options)
+        if await self.read(2) & 0x10:
+            raise RuntimeError("finish or abort the current program before switching")
+        await self.load(config["image"], config["allow"], config["od"])
+        if config["window"] is not None:
+            await self.window(*config["window"])
+        self.last_report = None
+        self._profile = config
+        settings = dict(config["settings"])
+        settings.update(name=config["name"], pins=config["pins"], words=len(config["image"])//2)
+        return settings
+
+    async def _run_profile(self, tx, polls):
+        if type(polls) is not int or polls < 1:
+            raise ValueError("polls must be positive")
+        if await self.read(2) & 0x10:
+            raise RuntimeError("program is already running")
+        # Each high-level exchange owns its queues. A NACK or timed-out
+        # WAIT can leave unconsumed TX bytes. Preserve diagnostics until
+        # the caller starts the next exchange, then flush before queuing.
+        await self.write(1, 4)
+        self.last_report = None
+        for value in tx:
+            await self.write(13, value)
+        await self.start()
+        report = await self.wait(polls)
+        self.last_report = report
+        if report["cause"] != 1 or report["status"] & 8:
+            raise OSError("transaction failed, inspect last_report")
+        return report["rx"]
+
+    async def exchange(self, data=b"", *, polls=300000):
+        """Run once. SPI and UART TX take 1..8 bytes. Input profiles take no payload."""
+        if not self.selected:
+            raise RuntimeError("select a profile first")
+        if self.selected == "I2C":
+            raise ValueError("use i2c_read_register(address, register)")
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError("expected bytes or bytearray")
+        if self._profile["accepts_tx"]:
+            if not 1 <= len(data) <= 8:
+                raise ValueError("expected 1..8 bytes per exchange")
+        elif data:
+            raise ValueError("this profile takes no TX data")
+        rx = await self._run_profile(data, polls)
+        if self.selected == "SPI" and len(rx) != len(data):
+            raise OSError("short SPI exchange")
+        return rx
+
+    async def i2c_read_register(self, address, register, *, polls=40000):
+        """Read one byte using a 7-bit target, 8-bit register and repeated START."""
+        if self.selected != "I2C":
+            raise RuntimeError("select I2C first")
+        if (type(address) is not int or not 8 <= address <= 0x77 or
+                type(register) is not int or not 0 <= register <= 255):
+            raise ValueError("expected a non-reserved 7-bit address and an 8-bit register")
+        rx = await self._run_profile((address << 1, register, (address << 1) | 1), polls)
+        if len(rx) != 1:
+            raise OSError("missing I2C register data")
+        return rx[0]
+
+    async def tcan_read32(self, address):
+        """Read one TCAN4550-Q1 SPI register. This does not start CAN traffic."""
+        if (self.selected != "SPI" or self._profile["settings"]["mode"] != 0
+                or self._profile["settings"]["lsb_first"]):
+            raise RuntimeError("TCAN4550 requires SPI mode 0, MSB first")
+        if type(address) is not int or not 0 <= address <= 0xfffc or address & 3:
+            raise ValueError("expected a word-aligned 16-bit address")
+        # TI TCAN4550-Q1 table 8-7. Keep chip select low for header and payload.
+        request = bytes((0x41, address >> 8, address & 255, 1, 0, 0, 0, 0))
+        reply = await self.exchange(request)
+        return int.from_bytes(reply[4:], "big")
 
     async def wait(self, polls=1000):
         """Return stopped state and consume the RX queue. Leave trace records intact."""

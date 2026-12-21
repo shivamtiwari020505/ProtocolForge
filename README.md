@@ -45,6 +45,42 @@ print(asyncio.run(read_rom(tt)))
 
 The loader checks each word before enabling drive permissions. The 1-Wire program arms one clock after the sampled rising edge. Its 15–60 µs presence window uses limits of `15 × MHz − 1` and `60 × MHz − 1` clocks, with expiry at `100 × MHz − 1`. Expect cause 1 (HALT), result 3 (in window), USER clear (status bit 3) and eight RX bytes. The driver drains RX on completion. Hardware testing on a physical board is pending.
 
+### Switch protocols without a reset
+
+Copy [protocolforge.py](tools/protocolforge.py), [pfasm.py](tools/pfasm.py) and [pf_profiles.py](tools/pf_profiles.py) to the board root, with the [examples](examples/) directory alongside them. After the same 40 MHz setup and reset, use one driver for all transactions. This example assigns separate pins to three peripherals.
+
+```python
+import asyncio
+from protocolforge import ProtocolForge
+
+async def demo(tt):
+    chip = ProtocolForge(tt)
+    await chip.select("UART", baudrate=115200, pins=(6,))
+    await chip.exchange(b"OK")
+
+    await chip.select("SPI", mode=0, frequency=1_000_000, pins=(0, 1, 2, 3))
+    device_id = await chip.tcan_read32(0)
+
+    await chip.select("I2C", frequency=100_000, pins=(4, 5))
+    sensor_id = await chip.i2c_read_register(0x53, 0)
+    return device_id, sensor_id
+
+print(asyncio.run(demo(tt)))
+```
+
+Only one profile runs at a time. `select()` checks the options and pin assignments, refuses to interrupt a running program and reads back the new image. Each pin tuple follows the signal order in the firmware table. Pins are released on HALT. Provide pull-ups on I²C, 1-Wire and active-low SPI chip select, and keep UART TX idle high between runs.
+
+| Profile | Host operation |
+|---|---|
+| `UART` | Send 1–8 bytes with `exchange(data)` or select `direction="rx"` and receive one byte with `exchange()`. Both use 8N1. |
+| `SPI` | `exchange(data)` returns 1–8 bytes with CS held low throughout. Modes 0–3 support both bit orders. Set `lsb_first=True` for LSB first. The maximum clock is 2 MHz at 40 MHz. |
+| `I2C` | `i2c_read_register(address, register)` takes a 7-bit address and an 8-bit register index. Choose 100,000 or 400,000 Hz nominal. Synchronization, instruction timing and clock stretching can lower the bus rate. |
+| `JTAG`, `PS/2`, `1-Wire`, `RETRY`, `PULSE` | Call `exchange()` to run the corresponding example once with its drive masks and timing window. |
+
+Each high-level exchange clears the queues and trace before starting. Inspect `chip.last_report` after a completed run, including an I²C NACK or UART framing error that raises `OSError`. Read any trace records before starting another exchange.
+
+The SPI test uses a simulated [TCAN4550-Q1](https://www.ti.com/lit/ds/symlink/tcan4550-q1.pdf) that responds to a mode 0, MSB-first register read. The eight-byte transaction reads `DEVICE_ID1` at address zero. CAN and CAN FD communication require additional controller setup and are outside this test.
+
 ## Run the I²C retry test
 
 Use Python 3.10 or later and Icarus Verilog with `iverilog` and `vvp` on your path. Run these commands from the repository root.
@@ -71,7 +107,7 @@ The host loads up to 128 words through the dedicated input and output pins. The 
 | `PULL`, `PUSH`, `IRQ`, `HALT` | Transfer bytes, signal the host or stop and release the pins |
 | `ARM`, `WATCH`, `CAP` | Classify a response, trace pin changes or record a timestamped sample |
 
-The [assembler](tools/assemble.py) writes each word low byte first. Use `--source examples/uart_tx.pfasm` in place of `--example retry` to assemble a file. The [reference model](tools/check_isa.py) defines the bit encodings and checks for overlap.
+The [assembler](tools/assemble.py) writes each word low byte first. Use `--source examples/uart_tx.pfasm` in place of `--example retry` to assemble a file. The board and desktop share the [instruction encodings](tools/pfasm.py). The [reference model](tools/check_isa.py) checks for overlap and exercises the generated profiles.
 
 `DELAY_US duration[,overhead]` rounds decimal microseconds to the nearest clock, subtracts the specified instruction overhead and emits one ordinary `DELAY` word. The result must fit 1–4,096 clocks. For example, `DELAY_US 6,1` emits 239 clocks at 40 MHz and 359 at 60 MHz. The preceding pin write supplies the remaining clock. Set `--clock-mhz` when assembling for a different simulation frequency. Raw `DELAY`, window registers and retry ages stay in clocks.
 
