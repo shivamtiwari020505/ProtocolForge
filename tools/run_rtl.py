@@ -1,9 +1,10 @@
 """Run ProtocolForge through just the eight host and eight protocol pins."""
 from pathlib import Path
 import argparse
+import random
 import subprocess
 import re
-from check_isa import PROGRAMS, DECODE, assemble
+from check_isa import PROGRAMS, DECODE, assemble, run
 from synth import ROOT, sources
 
 
@@ -14,11 +15,56 @@ def spi_source(mode, lsb):
     return text.replace("MSB", "LSB") if lsb else text
 
 
-def vectors(work):
-    images = {name: assemble(text) for name, text in PROGRAMS.items()}
+def window_vectors(work, seed):
+    """Compare real pin activity with the instruction model, including input latency."""
+    rng = random.Random(seed)
+    codes = {"EARLY": 2, "PASS": 3, "LATE": 4, "MISS": 5, "CANCEL": 6}
+    seen = set()
+    with (work / "windows.txt").open("w", encoding="ascii") as f:
+        for i in range(256):
+            p, q = rng.sample(range(8), 2)
+            falling, level = rng.randrange(2), rng.randrange(2)
+            edge = "FALL" if falling else "RISE"
+            qualifier = f",{q},{level}" if i%3 else ""
+            mask = rng.choice((0, 1 << p, 255))
+            lo, hi, end = sorted(rng.sample(range(3, 60), 3))
+            # ARM at cycle 4. A few images deliberately halt before timeout.
+            delay = 1 if i%16 == 12 else 60
+            words = assemble(f"WATCH {mask}\nDELAY 3\nARM {p},{edge}{qualifier}\nDELAY {delay}\nHALT")
+            age = (lo-1, lo, hi, hi+1, end, end+1, 1, None)[i%8]
+            drive = [rng.getrandbits(8) for _ in range(64)]
+            # Each drive follows edge n and reaches the sampled bus at n+3.
+            # Leave one eighth of cases fully random. In the others, hide
+            # earlier edges with the qualifier or hold the sense pin idle.
+            if age is not None:
+                for t in range(1, age+1):
+                    if qualifier and t < age:
+                        drive[t] = (drive[t] & ~(1 << q)) | ((1-level) << q)
+                    else:
+                        drive[t] = (drive[t] & ~(1 << p)) | (falling << p)
+                drive[age+1] = ((drive[age+1] & ~((1 << p) | (1 << q))) |
+                                ((1-falling) << p) | (level << q))
+            e = run(words, lambda e: drive[e.t-3] if e.t >= 3 else 0,
+                    initial=0, window=(lo, hi, end))
+            assert e.stop == "HALT"
+            if age is not None:
+                expected = ("CANCEL" if delay == 1 and age > 2 else
+                            "EARLY" if age < lo else "PASS" if age <= hi else
+                            "LATE" if age <= end else "MISS")
+                assert e.result == expected, (seed, i, e.result, expected)
+            seen.add(e.result)
+            # Five program words, three window registers, 64 pin bytes and expected state.
+            values = [*words, lo, hi, end, int.from_bytes(bytes(drive), "little"),
+                      codes[e.result], e.dt, e.sample, len(e.trace), int(e.ovf)]
+            print(*(f"{v:x}" for v in values), file=f)
+    assert seen == set(codes), seen
+
+
+def vectors(work, clock_mhz=40):
+    images = {name: assemble(text, clock_mhz=clock_mhz) for name, text in PROGRAMS.items()}
     for mode in range(4):
         for lsb in range(2):
-            images[f"spi_{mode}_{lsb}"] = assemble(spi_source(mode, lsb))
+            images[f"spi_{mode}_{lsb}"] = assemble(spi_source(mode, lsb), clock_mhz=clock_mhz)
     images["control"] = assemble("""LDI Y,3
 loop: MOV I,Y
 PUSH
@@ -67,11 +113,21 @@ def main():
     parser.add_argument("--netlist", type=Path, help="use a mapped netlist and the two IHP cell models in build")
     parser.add_argument("--sweep", action="store_true", help="run all retry ages 1..1201")
     parser.add_argument("--waves", action="store_true", help="write pins.vcd")
+    parser.add_argument("--seed", type=int, default=19, help="seed for differential pin tests")
+    parser.add_argument("--simulate-60", action="store_true",
+                        help="simulate all protocol examples at 60 MHz (RTL only, no timing signoff)")
     args = parser.parse_args()
-    work = ROOT / "build" / (args.netlist.stem + "_pins" if args.netlist else "rtl_pins")
+    if args.simulate_60 and (args.sweep or args.netlist):
+        parser.error("--simulate-60 is a separate RTL regression, incompatible with --sweep or --netlist")
+    mhz = 60 if args.simulate_60 else 40
+    run_name = args.netlist.stem + "_pins" if args.netlist else "rtl_pins"
+    work = ROOT / "build" / (run_name + ("_60" if args.simulate_60 else ""))
     work.mkdir(exist_ok=True, parents=True)
-    vectors(work)
-    flags = ["iverilog", "-g2012", "-Wall", "-s", "pf_pin_tb", "-o", str(work / "pins.vvp")]
+    vectors(work, mhz)
+    window_vectors(work, args.seed)
+    print(f"Response-window seed {args.seed}, {mhz} MHz", flush=True)
+    flags = ["iverilog", "-g2012", "-Wall", "-Itest", "-s", "pf_pin_tb",
+             f"-Ppf_pin_tb.MHZ={mhz}", "-o", str(work / "pins.vvp")]
     if args.netlist:
         flags += ["-DMAPPED", "-DFUNCTIONAL", "build/sg13cmos5l_udp.v",
                   functional_cells(work), str(args.netlist.resolve(strict=True))]

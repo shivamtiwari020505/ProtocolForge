@@ -1,0 +1,51 @@
+# Standard-speed 1-Wire Read ROM (33h), one device on P0, external pull-up.
+# ALLOW=01 OD=01. At F MHz set MIN=15*F-1, MAX=60*F-1 and END=100*F-1.
+SET 1,1
+DIR 1,1
+WAIT 0,HIGH
+SET 1,0
+CALL half_ms
+SET 1,1
+WAIT 0,RISE
+ARM 0,FALL              # one clock after synchronized release
+CALL half_ms            # checker captures presence during this delay
+JMP PASS,present
+bad: CAP 0xE4
+IRQ
+HALT
+present: JMP LO0,bad
+CALL one
+CALL one
+CALL zero
+CALL zero
+CALL one
+CALL one
+CALL zero
+CALL zero
+LDI Y,8
+byte: LDI X,8
+read: SET 1,0
+DELAY_US 6,1
+SET 1,1
+DELAY_US 8,1
+IN 0,LSB                # sample 14 us after the slot starts
+DELAY_US 56,2
+LOOP X,read
+PUSH
+LOOP Y,byte
+HALT
+
+half_ms: LDI X,10
+chunk: DELAY_US 50,1
+LOOP X,chunk
+RET
+one: SET 1,0
+DELAY_US 6,1
+SET 1,1
+DELAY_US 64,1
+RET
+zero: SET 1,0
+DELAY_US 60,1
+SET 1,1
+DELAY_US 10,1
+RET

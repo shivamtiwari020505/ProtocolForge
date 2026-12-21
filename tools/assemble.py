@@ -11,13 +11,15 @@ def main():
     src.add_argument("--example", choices=sorted(PROGRAMS))
     src.add_argument("--source", type=Path, help="user assembly file")
     parser.add_argument("-o", "--output", required=True, type=Path)
+    parser.add_argument("--clock-mhz", type=int, default=40,
+                        help="integer MHz for DELAY_US only (default 40). DELAY counts raw clocks")
     parser.add_argument("--listing", action="store_true", help="print word addresses and hex words")
     args = parser.parse_args()
     if args.source and args.source.resolve() == args.output.resolve():
         parser.error("choose an output path distinct from the input")
     text = PROGRAMS[args.example] if args.example else args.source.read_text(encoding="utf-8")
     try:
-        words = assemble(text)
+        words = assemble(text, clock_mhz=args.clock_mhz)
     except ValueError as error:
         parser.error(str(error))
     data = b"".join(w.to_bytes(2, "little") for w in words)

@@ -5,6 +5,7 @@ fixture explicitly models the two sampling clocks. No host link or physical timi
 """
 import argparse
 from collections import Counter
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -112,7 +113,10 @@ def encode(op, args, labels, size):
     return int(bits, 2)
 
 
-def assemble(src):
+def assemble(src, *, clock_mhz=40):
+    """DELAY_US emits one DELAY. Numeric DELAY operands always count clocks."""
+    if type(clock_mhz) is not int or clock_mhz <= 0:
+        raise ValueError("clock_mhz must be a positive integer")
     labels, lines = {}, []
     for line in src.splitlines():
         line = line.split("#")[0].strip()
@@ -129,6 +133,17 @@ def assemble(src):
     for line in lines:
         op, *rest = line.split(maxsplit=1)
         args = [a.strip() for a in rest[0].split(",")] if rest else []
+        if op == "DELAY_US":
+            if len(args) not in (1, 2):
+                raise ValueError("expected DELAY_US microseconds[,overhead_clocks]")
+            overhead = int(args[1], 0) if len(args) == 2 else 0
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", args[0]):
+                raise ValueError("DELAY_US expects a decimal duration in microseconds")
+            # Round to the nearest clock before compensating instruction overhead.
+            cycles = int(Fraction(args[0]) * clock_mhz + Fraction(1, 2)) - overhead
+            if overhead < 0 or not 1 <= cycles <= 4096:
+                raise ValueError(f"{line} must yield 1..4096 clocks with nonnegative overhead")
+            op, args = "DELAY", [str(cycles)]
         result.append(encode(op, args, labels, len(lines)))
     return result
 
@@ -322,6 +337,11 @@ def run(code, sample=lambda e: 255, **options):
 
 
 def check_contract():
+    for mhz in (40, 60):
+        assert assemble("DELAY_US 6,1\nDELAY 40", clock_mhz=mhz) == [0x5000+6*mhz-2, 0x5027]
+        assert assemble("DELAY_US 8.68", clock_mhz=mhz) == [0x5000 + (347 if mhz == 40 else 521) - 1]
+        for src in PROGRAMS.values():
+            assert len(assemble(src, clock_mhz=mhz)) <= 128
     expected = [0x1803, 0x3800, 0x5000, 0x5FFF, 0x6880, 0x8808, 0x9007, 0xF8C8]
     assert assemble("SET 0x03,1\nOUT 0,LSB\nDELAY 1\nDELAY 4096\nWAIT 1,RISE\n"
                     "LDI X,8\nLOOP X,7\nARM 0,FALL,1,1") == expected
@@ -330,7 +350,8 @@ def check_contract():
         0x1801, 0x2801, 0x0001, 0x8808, 0x5157, 0x1001, 0x5159,
         0x3800, 0x5158, 0x9007, 0x1801, 0x5159, 0x0000,
     ]
-    for bad in ("DELAY 0", "DELAY 4097", "HALT\n"*129, "CAP 0", "WAIT 8,LOW",
+    for bad in ("DELAY_US 1,40", "DELAY_US 103", "DELAY_US 3,-1", "DELAY_US 1,2,3",
+                "DELAY 0", "DELAY 4097", "HALT\n"*129, "CAP 0", "WAIT 8,LOW",
                 "JMP AL,1", "CALL missing", "a: HALT\na: HALT", "DIR 256,1",
                 "ARM 0,FALL,3,2", "LDI X,256", "LOOP I,0", "JMP -,0"):
         try:

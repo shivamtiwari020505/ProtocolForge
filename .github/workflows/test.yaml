@@ -30,6 +30,7 @@ jobs:
         run: |
           python tools/check_isa.py
           python tools/run_rtl.py
+          python tools/run_rtl.py --simulate-60 --seed 60
 
       - name: Run tests
         run: |

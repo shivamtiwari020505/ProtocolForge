@@ -2,9 +2,9 @@
 // All DUT stimulus and checks use external pins, also on a mapped netlist.
 `timescale 1ns/1ps
 `default_nettype none
-module pf_pin_tb;
+module pf_pin_tb #(parameter integer MHZ = 40);
     reg clk = 0, rst_n = 0, ena = 0;
-    always #12.5 clk = ~clk;
+    always #(500.0/MHZ) clk = ~clk;
     reg [7:0] ui = 0, peer = 8'hff;
     wire [7:0] uo, pin_out, oe;
     reg sensor_en = 0;
@@ -190,6 +190,8 @@ module pf_pin_tb;
         end
     endtask
 
+    localparam integer UART_BIT = (MHZ*1000000+57600)/115200;
+    localparam integer UART_START = UART_BIT+1, UART_END = UART_START+10*UART_BIT;
     task automatic uart_tx(input [7:0] value);
         integer t;
         reg [9:0] frame;
@@ -197,14 +199,14 @@ module pf_pin_tb;
         begin
             frame = {1'b1,value,1'b0};
             wr(13,value); wr(1,2);
-            for(t=0;t<=3818;t=t+1) begin
+            for(t=0;t<=UART_END;t=t+1) begin
                 if(t>0) ticks(1);
-                expected = (t<348 || t>=3818) ? 1'b1 : frame[(t-348)/347];
-                if(oe !== ((t>=1 && t<3818) ? 8'h01 : 8'h00) ||
-                   pin_out[0] !== expected || uo[5] !== (t<3818))
+                expected = (t<UART_START || t>=UART_END) ? 1'b1 : frame[(t-UART_START)/UART_BIT];
+                if(oe !== ((t>=1 && t<UART_END) ? 8'h01 : 8'h00) ||
+                   pin_out[0] !== expected || uo[5] !== (t<UART_END))
                     $fatal(1,"UART TX T=%0d expected=%b got=%b oe=%h",t,expected,pin_out[0],oe);
             end
-            finish_run(1); check_time(3818); check_reg(4,12);
+            finish_run(1); check_time(UART_END); check_reg(4,12);
         end
     endtask
     task automatic uart_rx(input [7:0] value, input bit bad_stop, input integer period);
@@ -227,22 +229,22 @@ module pf_pin_tb;
             tx=8'ha6; rx=8'h9b; peer='hff;
             load_image($sformatf("spi_%0d_%0d.hex",mode,lsb),7,0);
             wr(13,tx); wr(1,2);
-            first = (mode%2) ? 25 : 35;
-            sample_edge = first + 20*(mode%2);
-            for(t=1;t<=355;t=t+1) begin
-                n = (t-sample_edge+20)/40;
+            first = 5 + MHZ/2 + (mode[0] ? 0 : MHZ/4);
+            sample_edge = first + (MHZ/2)*(mode%2);
+            for(t=1;t<=first+8*MHZ;t=t+1) begin
+                n = (t-sample_edge+MHZ/2)/MHZ;
                 if (n<0) n=0;
                 if (n>7) n=7;
                 idx = lsb ? n : 7-n;
                 peer[3]=rx[idx];
                 ticks(1);
-                clk_edge = (t-first)/20;
+                clk_edge = (t-first)/(MHZ/2);
                 expected_sck = mode[1] ^ (t>=first && clk_edge<16 && !(clk_edge%2));
-                if (t>=2 && t<355-(mode%2)*10) begin
+                if (t>=2 && t<first+8*MHZ) begin
                     if (oe !== 7 || pin_out[0] !== expected_sck || pin_out[2] !== (t<5))
                         $fatal(1,"SPI mode %0d T=%0d pins=%h oe=%h",mode,t,pin_out,oe);
                 end
-                if (t>=sample_edge && (t-sample_edge)%40==0 && t<sample_edge+320 &&
+                if (t>=sample_edge && (t-sample_edge)%MHZ==0 && t<sample_edge+8*MHZ &&
                     pin_out[1] !== tx[idx]) $fatal(1,"SPI MOSI bit %0d",idx);
             end
             if (!pin_out[2]) $fatal(1,"SPI CS not deasserted");
@@ -255,10 +257,11 @@ module pf_pin_tb;
             load_image("uart_tx.hex",1,0);
             uart_tx(8'ha6); uart_tx(0); uart_tx(255);
             load_image("uart_rx.hex",0,255);
-            uart_rx(8'hc3,0,341); uart_rx(8'h35,0,353); uart_rx(0,1,347);
-            $display("PASS UART 3819 clocks per TX run, RX baud mismatch and framing error");
+            uart_rx(8'hc3,0,UART_BIT-3*MHZ/20); uart_rx(8'h35,0,UART_BIT+3*MHZ/20);
+            uart_rx(0,1,UART_BIT);
+            $display("PASS UART %0d clocks/bit, RX baud mismatch and framing error",UART_BIT);
             for(m=0;m<4;m=m+1) begin spi_check(m,0); spi_check(m,1); end
-            $display("PASS SPI modes 0-3, both bit orders, 20 clocks per half cycle");
+            $display("PASS SPI modes 0-3, both bit orders, %0d clocks per half cycle",MHZ/2);
         end
     endtask
 
@@ -281,8 +284,8 @@ module pf_pin_tb;
                 end else begin
                     check_reg(2,'h26); check_reg(14,'he5);
                     rd('h1c,lo); rd('h1d,hi);
-                    if(j==0 && {hi,lo} !== 16'd16115) $fatal(1,"read time %0d",{hi,lo});
-                    if(j==1 && {hi,lo} <= 16115) $fatal(1,"stretch unobserved");
+                    if(j==0 && {hi,lo} != 398*MHZ+195) $fatal(1,"read time %0d",{hi,lo});
+                    if(j==1 && {hi,lo} <= 398*MHZ+195) $fatal(1,"stretch unobserved");
                     $display("PASS ADXL345 read E5, stretch setting %0d ns, HALT at T=%0d",
                              sensor.stretch_ns,{hi,lo});
                 end
@@ -418,6 +421,8 @@ module pf_pin_tb;
         end
     endtask
 
+    `include "protocol_checks.svh"
+
 `ifndef MAPPED
     reg [15:0] probe_word;
     wire is_legal;
@@ -444,6 +449,10 @@ module pf_pin_tb;
         sensor_checks();
         pulse_checks();
         retry_checks();
+        jtag_checks();
+        ps2_checks();
+        onewire_checks();
+        window_checks();
         $display("PASS ProtocolForge pins, %0d reads, %0d writes",reads,writes);
         $finish;
     end

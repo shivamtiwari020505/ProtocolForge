@@ -1,0 +1,28 @@
+# PS/2 device to host. P0 data, P1 clock. ALLOW=00. Idle high.
+# Y tracks parity of the data bits. Publish only a complete, valid frame.
+WAIT 1,FALL
+JMP HI0,bad
+LDI X,8
+LDI Y,0
+bit: WAIT 1,FALL
+IN 0,LSB
+JMP LO0,next
+CMP Y,0
+JMP EQ,odd
+LDI Y,0
+JMP AL,next
+odd: LDI Y,1
+next: LOOP X,bit
+WAIT 1,FALL
+CMP Y,0
+JMP EQ,expect_one
+JMP HI0,bad
+JMP AL,stop
+expect_one: JMP LO0,bad
+stop: WAIT 1,FALL
+JMP LO0,bad
+PUSH
+HALT
+bad: CAP 0xE3
+IRQ
+HALT

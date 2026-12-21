@@ -1,0 +1,43 @@
+# Single TAP with IDCODE selected by reset. TCK, TMS, TDI, TDO on P0..P3.
+# ALLOW=07 OD=00. TDI stays low. Receive four bytes, least significant first.
+SET 0x02,1
+DIR 0x07,1
+LDI X,6
+reset: CALL clock
+LOOP X,reset
+SET 0x02,0
+CALL clock              # Run-Test/Idle
+SET 0x02,1
+CALL clock              # Select-DR-Scan
+SET 0x02,0
+CALL clock              # Capture-DR
+CALL clock              # Shift-DR
+LDI Y,3
+byte: LDI X,8
+bit: CALL shift
+LOOP X,bit
+PUSH
+LOOP Y,byte
+LDI X,7
+tail: CALL shift
+LOOP X,tail
+SET 0x02,1
+CALL shift              # sample bit 31 on the edge entering Exit1-DR
+PUSH
+CALL clock              # Update-DR
+SET 0x02,0
+CALL clock              # Run-Test/Idle
+DELAY_US 1
+HALT
+
+shift: DELAY_US 1
+SET 0x01,1
+IN 3,LSB
+DELAY_US 1,2
+SET 0x01,0
+RET
+clock: DELAY_US 1
+SET 0x01,1
+DELAY_US 1,1
+SET 0x01,0
+RET

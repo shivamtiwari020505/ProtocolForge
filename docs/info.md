@@ -28,3 +28,5 @@ Read register 00 and expect 10 hex. To transmit A6 as an 8N1 UART frame on pin P
 ## External hardware
 
 Use a host capable of driving the eight dedicated inputs and reading the eight dedicated outputs. The UART example needs an idle pull-up on P0 and a logic analyzer or UART receiver with compatible logic levels. I²C examples need SDA and SCL pull-ups on P0 and P1. Use a common ground. The retry demonstration also uses P2 as a marker output.
+
+For JTAG connect P0 through P3 to TCK, TMS, TDI and TDO respectively. For PS/2 use P0 for data and P1 for clock. Leave both pins as inputs. For 1-Wire use a single externally powered device on P0 with a pull-up. Match I/O voltages to the board and use level shifting where needed.
