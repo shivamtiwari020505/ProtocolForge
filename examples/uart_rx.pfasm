@@ -1,4 +1,6 @@
-WAIT 1,FALL
+# Arm only after sampling idle high. Poll every clock until the start bit.
+idle: JMP LO1,idle
+start: JMP HI1,start
 DELAY_US 4.34,2
 JMP HI1,bad
 LDI X,8

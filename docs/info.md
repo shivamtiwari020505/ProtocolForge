@@ -25,6 +25,19 @@ Read register 00 and expect 10 hex. To transmit A6 as an 8N1 UART frame on pin P
 1801 2801 0001 8808 5157 1001 5159 3800 5158 9007 1801 5159 0000
 ```
 
+### Parallel loopback
+
+With the chip stopped and all host drivers on P0 through P7 disabled, connect P0 to P4, P1 to P5, P2 to P6 and P3 to P7. Disconnect other peripherals first. The program below drives the low four pins together with WRITE and captures all eight synchronized levels with SAMPLE.
+
+1. Write 01 to register 01 to clear the image. Write 0F to 09 and 00 to 0A so only P0 through P3 can drive.
+2. Load these words through registers 06 and 07 as above. Expect 0C in register 05.
+3. Write 05 then 0A to register 0D. Write 02 to 01 to start.
+4. After HALT, expect 01 in register 03. Read register 0E twice and expect 55 followed by AA.
+
+```
+0001 140F 280F 5001 4001 0002 720B 0001 140F 5000 7004 0000
+```
+
 ## External hardware
 
 Use a host capable of driving the eight dedicated inputs and reading the eight dedicated outputs. The UART example needs an idle pull-up on P0 and a logic analyzer or UART receiver with compatible logic levels. I²C examples need SDA and SCL pull-ups on P0 and P1. Use a common ground. The retry demonstration also uses P2 as a marker output.

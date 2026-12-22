@@ -3,7 +3,7 @@ project:
   title: "ProtocolForge"
   author: "Shivam Tiwari"
   discord: ""
-  description: "Programmable serial I/O with an independent response timing checker"
+  description: "Programmable serial and parallel I/O with an independent response timing checker"
   language: "Verilog"
   clock_hz: 40000000
   tiles: "8x4"

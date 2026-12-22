@@ -1,6 +1,8 @@
 # PS/2 device to host. P0 data, P1 clock. ALLOW=00. Idle high.
 # Y tracks parity of the data bits. Publish only a complete, valid frame.
-WAIT 1,FALL
+# Allow an indefinite gap before the frame. Only later clocks have a deadline.
+idle: JMP LO1,idle
+start: JMP HI1,start
 JMP HI0,bad
 LDI X,8
 LDI Y,0

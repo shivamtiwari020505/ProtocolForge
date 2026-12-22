@@ -1,0 +1,14 @@
+# P0..P3 output, P4..P7 reply. ALLOW=0x0f, OD=0, queue 1..8 bytes.
+# Drive the low nibble of each TX byte. RX returns {reply, driven nibble}.
+PULL
+WRITE 0x0f
+DIR 0x0f,1
+DELAY 2
+read: SAMPLE
+PUSH
+JMP TXEMPTY,done
+PULL
+WRITE 0x0f
+DELAY 1
+JMP AL,read
+done: HALT

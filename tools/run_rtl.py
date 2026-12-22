@@ -5,10 +5,12 @@ import random
 import subprocess
 import re
 if __package__:
-    from .check_isa import PROGRAMS, DECODE, assemble, run
+    from .check_isa import PROGRAMS, DECODE, assemble, profile_words, run
+    from .pf_profiles import profile
     from .synth import ROOT, sources
 else:
-    from check_isa import PROGRAMS, DECODE, assemble, run
+    from check_isa import PROGRAMS, DECODE, assemble, profile_words, run
+    from pf_profiles import profile
     from synth import ROOT, sources
 
 
@@ -66,6 +68,20 @@ def window_vectors(work, seed):
 
 def vectors(work, clock_mhz=40):
     images = {name: assemble(text, clock_mhz=clock_mhz) for name, text in PROGRAMS.items()}
+    images["uart_rx_p7"] = profile_words(
+        profile("UART", direction="rx", pins=(7,), clock_mhz=clock_mhz))
+    images["masks"] = assemble("""SET 0xa5,1
+DIR 0xff,1
+LDI O,0x5a
+WRITE 0x0f
+WRITE 0
+WRITE 0xf0
+WRITE 0xff
+LDI O,0xa5
+WRITE 0xff
+HALT""")
+    images["samples"] = assemble(
+        "LDI I,0xcc\nDELAY 2\nSAMPLE\nPUSH\nSAMPLE\nPUSH\nHALT")
     for mode in range(4):
         for lsb in range(2):
             images[f"spi_{mode}_{lsb}"] = assemble(spi_source(mode, lsb), clock_mhz=clock_mhz)
@@ -131,20 +147,28 @@ def main():
     parser.add_argument("--sweep", action="store_true", help="run all retry ages 1..1201")
     parser.add_argument("--waves", action="store_true", help="write pins.vcd")
     parser.add_argument("--seed", type=int, default=19, help="seed for differential pin tests")
+    parser.add_argument("--bus-only", action="store_true", help="run just the parallel bus benchmark and checks")
     parser.add_argument("--simulate-60", action="store_true",
                         help="simulate all protocol examples at 60 MHz (RTL only, no timing signoff)")
     args = parser.parse_args()
+    if args.bus_only and args.sweep:
+        parser.error("--bus-only cannot be combined with --sweep")
     if args.simulate_60 and (args.sweep or args.netlist):
         parser.error("--simulate-60 is a separate RTL regression, incompatible with --sweep or --netlist")
     mhz = 60 if args.simulate_60 else 40
     run_name = args.netlist.stem + "_pins" if args.netlist else "rtl_pins"
+    if args.bus_only:
+        run_name += "_bus"
     work = ROOT / "build" / (run_name + ("_60" if args.simulate_60 else ""))
     work.mkdir(exist_ok=True, parents=True)
     vectors(work, mhz)
-    window_vectors(work, args.seed)
-    print(f"Response-window seed {args.seed}, {mhz} MHz", flush=True)
+    if not args.bus_only:
+        window_vectors(work, args.seed)
+        print(f"Response-window seed {args.seed}, {mhz} MHz", flush=True)
     build_pin_tb(work, mhz, args.netlist)
     switches = (["+sweep"] if args.sweep else []) + (["+waves"] if args.waves else [])
+    if args.bus_only:
+        switches.append("+bus")
     subprocess.run(["vvp", "pins.vvp", *switches], cwd=work, check=True)
 
 

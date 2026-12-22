@@ -1,9 +1,11 @@
-read_verilog -formal -sv src/pf_decode.v src/pf_engine.v src/sync_fifo.v src/pf_observer.v formal/safety.sv
+read_verilog -formal -DPF_ENGINE_PROOF -sv src/pf_decode.v src/pf_engine.v src/sync_fifo.v src/pf_observer.v formal/safety.sv
 design -save inputs
 prep -top engine_safety -flatten
 async2sync
 chformal -lower
 opt_clean
+# Include pin safety and the WRITE/SAMPLE state transition assertions.
+select -assert-min 12 t:$assert
 sat -verify -prove-asserts -set-assumes -tempinduct -seq 2 -maxsteps 6 -timeout 25
 
 design -load inputs
@@ -12,4 +14,5 @@ async2sync
 chformal -lower
 memory_map
 opt_clean
+select -assert-any t:$assert
 sat -verify -prove-asserts -seq 12 -timeout 25

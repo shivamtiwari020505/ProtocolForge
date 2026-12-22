@@ -3,11 +3,11 @@
 [![RTL tests](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/test.yaml/badge.svg?branch=main)](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/test.yaml)
 [![Tiny Tapeout](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/gds.yaml/badge.svg?branch=main)](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/gds.yaml)
 
-ProtocolForge is a programmable serial I/O ASIC for Tiny Tapeout. A 16-bit instruction engine drives eight bidirectional pins. An independent circuit measures the first qualifying input edge, even while the engine is executing a delay. Firmware can use the result to change the next transaction without waiting for the host.
+ProtocolForge is a programmable serial and parallel I/O ASIC for Tiny Tapeout. A 16-bit instruction engine drives eight bidirectional pins. An independent circuit measures the first qualifying input edge, even while the engine is executing a delay. Firmware can use the result to change the next transaction without waiting for the host.
 
 **Target** · IHP 130 nm CMOS5L · 8 × 4 tiles · 40 MHz · [Pinout](info.yaml) · [Board test](docs/info.md)
 
-The [40 MHz layout](https://github.com/shivamtiwari020505/ProtocolForge/actions/runs/50622004961) passed GDS, precheck and gate-level simulation. At a 25 ns period, the worst extracted setup and hold slacks were +6.559 ns and +0.098 ns. The slow-corner estimate was 54.23 MHz. The [demo board](https://tinytapeout.com/competitions/jane-street-tt-protocol-emulator/) can generate 60 MHz. Use 40 MHz for this layout.
+The [previous 40 MHz layout](https://github.com/shivamtiwari020505/ProtocolForge/actions/runs/50622004961) passed GDS, precheck and gate-level simulation before the parallel instructions were added. Its worst extracted setup and hold slacks were +6.559 ns and +0.098 ns. Check the [GDS workflow](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/gds.yaml) for results on the revision you are using. The hardware target is 40 MHz. The 60 MHz tests exercise firmware in simulation.
 
 ## Firmware
 
@@ -21,9 +21,10 @@ Each example uses the same silicon. Load one image at a time. The masks below ar
 | [I²C register target](examples/i2c_target.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Emulate one register, inject a NACK, hold SCL low, alter the reply or time a retry |
 | [I²C retry probe](examples/retry.pfasm) | P0 SDA, P1 SCL, P2 marker | 05 / 03 | Reject the first probe and time the retry while driving a marker |
 | [JTAG IDCODE](examples/jtag_idcode.pfasm) | P0 TCK, P1 TMS, P2 TDI, P3 TDO | 07 / 00 | Reset one TAP that selects IDCODE by default. Return four bytes, least significant first. |
-| [PS/2 receiver](examples/ps2_rx.pfasm) | P0 data, P1 clock | 00 / FF | Receive one frame. Reject bad start, parity or stop bits. A missing clock can trigger WAIT timeout. |
+| [PS/2 receiver](examples/ps2_rx.pfasm) | P0 data, P1 clock | 00 / FF | Receive one frame. Reject bad start, parity or stop bits. A missing clock during a frame triggers WAIT timeout. |
 | [1-Wire Read ROM](examples/onewire_rom.pfasm) | P0 DQ with pull-up | 01 / 01 | Check presence during reset recovery, then read eight raw bytes from a single device. Verify the checksum separately. |
 | [Pulse classifier](examples/pulse.pfasm) | P4 pulse | 00 / FF | Classify the sampled width using the response window |
+| [Parallel bus](examples/bus.pfasm) | P0–P3 request, P4–P7 reply | 0F / 00 | Send 1–8 nibbles and capture all eight pins for each reply |
 
 ### Load a program from the board
 
@@ -80,6 +81,8 @@ Only one profile runs at a time. `select()` checks the options and pin assignmen
 | `JTAG`, `PS/2`, `1-Wire`, `RETRY`, `PULSE` | Call `exchange()` to run the corresponding example once with its drive masks and timing window. |
 
 Each high-level exchange clears the queues and trace before starting. Inspect `chip.last_report` after a completed run, including an I²C NACK or UART framing error that raises `OSError`. Read any trace records before starting another exchange.
+
+UART RX and PS/2 can listen indefinitely before a frame. Each needs to sample its input high before the first falling edge counts. For UART this is RX, and for PS/2 it is the clock. Arm before the sender starts. If `exchange()` reaches its host poll limit, use `await chip.wait()` to continue waiting for the same frame. To cancel, check that `await chip.read(2) & 0x10` is set, then issue `await chip.write(1, 3)`. A stopped PS/2 receiver with cause 5 timed out waiting for a clock **within** a frame.
 
 The SPI test uses a simulated [TCAN4550-Q1](https://www.ti.com/lit/ds/symlink/tcan4550-q1.pdf) that responds to a mode 0, MSB-first register read. The eight-byte transaction reads `DEVICE_ID1` at address zero. CAN and CAN FD communication require additional controller setup and are outside this test.
 
@@ -147,6 +150,7 @@ The host loads up to 128 words through the dedicated input and output pins. The 
 | Instructions | Function |
 |---|---|
 | `SET`, `DIR`, `OUT`, `IN` | Set pin levels and directions or shift one bit at a time |
+| `WRITE`, `SAMPLE` | Update masked outputs together or read all eight synchronized pins in one clock |
 | `DELAY`, `WAIT` | Count 1–4,096 clocks or wait for a level or edge with a timeout |
 | `LDI`, `MOV`, `CMP`, `LOOP`, `JMP`, `CALL`, `RET` | Move data, compare registers and control execution |
 | `PULL`, `PUSH`, `IRQ`, `HALT` | Transfer bytes, signal the host or stop and release the pins |
@@ -160,9 +164,52 @@ The [assembler](tools/assemble.py) writes each word low byte first. Use `--sourc
 
 Run `python tools/check_isa.py --sweep` to cover all 256 reply values with and without stretching at both I²C rates and both clock settings. With the packages in `test/requirements.txt`, `python tools/run_cocotb.py` connects two simulated chips as controller and target. An independent controller also verifies the target through its external pins at RTL and gate level, including retries at ages 199, 200, 800 and 801.
 
-The RTL regression checks all 65,536 instruction encodings, loads and reads back programs over the host link, then exercises the six protocols and pulse classifier through the external pins. Each run compares 256 seeded input streams with the reference model, checking the first qualifying edge, response age, sampled pins, trace occupancy and overflow. Use `--seed` to reproduce a run.
+The RTL regression checks all 65,536 instruction encodings, loads and reads back programs over the host link, then exercises the serial protocols, parallel bus and pulse classifier through the external pins. Each run compares 256 seeded input streams with the reference model, checking the first qualifying edge, response age, sampled pins, trace occupancy and overflow. Use `--seed` to reproduce a run.
 
-Run `python tools/run_rtl.py --simulate-60 --seed 60` for the experimental 60 MHz RTL test. It checks firmware timing in digital simulation only. The [cocotb test](test/test.py) exercises the Python driver at RTL and on the gate netlist. Run `yosys -s formal/prove.ys` to check pin safety and a bounded response window. [GitHub Actions](https://github.com/shivamtiwari020505/ProtocolForge/actions) reports build results.
+Run `python tools/run_rtl.py --simulate-60 --seed 60` for the experimental 60 MHz RTL test. Both clock settings exercise 3 ms of idle before reception, startup with the line low, error handling and recovery after abort. These are digital simulations. The [cocotb test](test/test.py) exercises the Python driver at RTL and on the gate netlist.
+
+Run `python tools/check_programs.py --seed 19 --count 256` to load randomized programs covering all 22 instructions and 256 WRITE masks over the host pins. The [RTL testbench](test/program_checks.svh) samples the engine, synchronizers, queues and response checker each execution clock. The [runner](tools/check_programs.py) compares them with the instruction model. On a mismatch it writes the original case and a reduced program to `build/programs/first.json` and `build/programs/reduced.json`. Run `python tools/check_programs.py --replay build/programs/reduced.json` to repeat the comparison through the failing clock.
+
+Run `yosys -s formal/prove.ys` to prove pin safety and the parallel operations by induction and check the response window over 12 steps. Run `yosys -s formal/legacy.ys` to compare engine outputs and next state for every word accepted by the previous decoder. [CI](.github/workflows/test.yaml) uses [OSS CAD Suite 2026-07-20](https://github.com/YosysHQ/oss-cad-suite-build/releases/tag/2026-07-20) for these proofs.
+
+## Parallel I/O
+
+The engine executes each of these instructions in one clock. The host interface still reports version `0x10`. The [previous 40 MHz design](https://github.com/shivamtiwari020505/ProtocolForge/tree/d6dfc958b81c5b00329922b9b8ca6df2fb25e2a3) treats both encodings as illegal. Use the legacy image on that design.
+
+| Instruction | Word | Effect |
+|---|---|---|
+| `WRITE mask` | `0x1400` through `0x14FF` | Each set bit in the mask copies the corresponding bit of O to the pin latch. Other bits keep their levels. O and the directions stay unchanged. ALLOW and open drain still control drive enables. |
+| `SAMPLE` | `0x4001` | Replace I with all eight synchronized pin levels. Use `PUSH` to enqueue the byte. |
+
+Bit 0 of O and I corresponds to physical P0. Pin remapping changes the WRITE mask only. The synchronizers sample pins individually. A peer must meet setup and hold requirements across all lanes for a coherent byte.
+
+The [four-bit bus example](examples/bus.pfasm) drives P0–P3 from each TX byte and reads the response on P4–P7. The [test peer](test/parallel_checks.svh) returns the request plus one modulo 16. The first two requests switch from `0101` to `1010` on one edge. The program leaves two intervening clocks between changing the bus and sampling it. Each RX byte contains the reply above the request.
+
+| Eight transfers at 40 MHz | [Legacy image](examples/bus_legacy.pfasm) | [Parallel image](examples/bus.pfasm) |
+|---|---:|---:|
+| Firmware words | 25 | 12 |
+| Execution clocks including HALT | 138 | 58 |
+| Time excluding host transfers | 3.45 µs | 1.45 µs |
+| Clocks per subsequent transfer | 17 | 7 |
+
+Run the following from the repository root. Omit `--bus-only` for the full protocol suite.
+
+```sh
+python tools/assemble.py --example bus -o build/bus.bin
+python test/test_parallel.py
+python tools/run_rtl.py --bus-only
+```
+
+### Local synthesis and timing
+
+These commands map the design with Yosys and ABC, check register paths with an ideal 25 ns clock at typical and slow corners, and simulate the mapped bus in Icarus. Set `STA` if the OpenSTA executable is outside your PATH. Use the GDS workflow for routing and extracted timing.
+
+```sh
+python tools/prepare_cells.py
+python tools/synth.py
+bash tools/timing.sh
+python tools/run_rtl.py --bus-only --netlist build/typ.v
+```
 
 ## License
 

@@ -25,7 +25,7 @@ PROGRAMS = {path.stem: path.read_text(encoding="utf-8")
 
 def decode_table():
     """Check bit-template overlap, reserved fields and independent decode counts."""
-    assert len(FORMATS) == len(ROWS) == 20, ROWS
+    assert len(FORMATS) == len(ROWS) == 22, ROWS
     table = [None] * 65536
     for op, bits in FORMATS.items():
         assert len(bits) == 16, (op, bits)
@@ -45,7 +45,7 @@ def decode_table():
     expected = dict(HALT=1, PULL=1, PUSH=1, IRQ=1, RET=1, SET=512, DIR=512,
                     OUT=16, IN=16, DELAY=4096, WAIT=32, JMP=28*128,
                     LDI=1024, LOOP=256, CMP=1024, CAP=255, CALL=128,
-                    MOV=16, WATCH=256, ARM=16*17)
+                    MOV=16, WATCH=256, ARM=16*17, WRITE=256, SAMPLE=1)
     assert Counter(w for w in table if w) == expected
     return table
 
@@ -147,6 +147,10 @@ class Engine:
             nxt, self.link = self.link, None
         elif op == "SET":
             self.p = (self.p & ~k) | (k if v else 0)
+        elif op == "WRITE":
+            self.p ^= (self.p ^ self.reg[0]) & k
+        elif op == "SAMPLE":
+            self.reg[1] = s
         elif op == "DIR":
             self.d = (self.d & ~k) | (k if v else 0)
         elif op == "OUT":
@@ -201,10 +205,11 @@ class Engine:
         self.pc, self.prev, self.t = nxt, s, self.t + 1
 
 
-def run(code, sample=lambda e: 255, **options):
-    engine = Engine(assemble(code) if isinstance(code, str) else code, **options)
+def run(code, sample=lambda e: 255, *, max_clocks=100_001, **options):
+    words = assemble(code) if isinstance(code, str) else code
+    engine = Engine(words, **options)
     while engine.stop is None:
-        if engine.t > 100_000:
+        if engine.t >= max_clocks:
             raise AssertionError(f"unexpected hang at word {engine.pc}")
         engine.tick(sample(engine))
     assert engine.oe == 0
@@ -336,16 +341,18 @@ def check_profiles():
         for name, example in (("JTAG", "jtag_idcode"), ("PS/2", "ps2_rx"),
                               ("1-Wire", "onewire_rom"), ("RETRY", "retry"), ("PULSE", "pulse")):
             assert profile_words(profile(name, clock_mhz=mhz)) == assemble(PROGRAMS[example], clock_mhz=mhz)
-        # A slow UART bit spans more than one DELAY word.
+        # A slow UART bit spans more than one DELAY word. Start after a long
+        # idle, using an explicit simulation bound separate from WAIT_LIMIT.
         period = (clock + 4800)//9600
+        idle = 3000*mhz
         frame = [0] + [bit(0x96, i) for i in range(8)] + [1]
         config = profile("UART", clock_mhz=mhz, baudrate=9600, direction="rx", pins=(7,))
 
         def peer(e):
-            n = (e.t - 10)//period
+            n = (e.t - idle)//period
             return (frame[n] if 0 <= n < 10 else 1) << 7
 
-        e = run(profile_words(config), peer)
+        e = run(profile_words(config), peer, max_clocks=idle+10*period)
         assert e.stop == "HALT" and e.rx == [0x96] and not e.user
         for half in (10, mhz//2):
             for mode in range(4):

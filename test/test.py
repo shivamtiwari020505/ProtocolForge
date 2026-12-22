@@ -46,6 +46,27 @@ async def loader_uart_and_checker(dut):
         if 348 <= t < 3818:
             assert int(dut.uio_out.value) == frame[(t - 348) // 347], t
     assert await h.read(3) == 1
+
+    # The four driven bits must switch together. Return the next nibble
+    # on P4..P7 and feed the driven levels back through the pin synchronizers.
+    await h.load(image("bus"), allow=0x0F, od=0)
+    await h.write(13, 0xA5)
+    await h.write(13, 0x5A)
+    dut.uio_in.value = 0xFF
+    await h.start()
+    for t in range(16):
+        if t:
+            await edge(dut)
+        driving = 2 <= t < 15
+        assert int(dut.uio_oe.value) == (0x0F if driving else 0), t
+        if driving:
+            request = int(dut.uio_out.value) & 15
+            assert request == (5 if t < 9 else 10), t
+            dut.uio_in.value = ((request + 1) << 4) | request
+    report = await h.wait()
+    assert report["cause"] == 1 and report["rx"] == bytes([0x65, 0xBA])
+    dut.uio_in.value = 0
+
     # Same physical pins, new firmware, no reset. Boundaries 19 and 20
     # exercise adjacent outcomes of the response-window comparator.
     await h.load(image("pulse"))

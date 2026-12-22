@@ -98,7 +98,10 @@ module pf_engine (
         next_p = p;
         next_d = d;
         case (op)
-            4'h1: next_p = word[11] ? p | imm : p & ~imm;
+            // WRITE selects the matching bit of O for each enabled lane.
+            // SET broadcasts its immediate level. Both use the same OE path.
+            4'h1: next_p = (p & ~imm) |
+                           (imm & (word[10] ? o : {8{word[11]}}));
             4'h2: next_d = word[11] ? d | imm : d & ~imm;
             4'h3: next_p[pin] = word[11] ? o[0] : o[7];
             default: begin end
@@ -187,7 +190,8 @@ module pf_engine (
                         default: begin end
                     endcase
                     4'h3: o <= word[11] ? {1'b0,o[7:1]} : {o[6:0],1'b0};
-                    4'h4: i <= word[11] ? {pins[pin],i[7:1]} : {i[6:0],pins[pin]};
+                    4'h4: i <= word[0] ? pins : // SAMPLE uses the same synchronized bus as IN
+                               word[11] ? {pins[pin],i[7:1]} : {i[6:0],pins[pin]};
                     4'h7: if (take_branch) pc <= target;
                     4'h8, 4'hd: case (word[11:10])
                         0: o <= load_data;
@@ -211,6 +215,9 @@ module pf_engine (
             end
         end
     end
+`ifdef PF_ENGINE_PROOF
+    `include "formal/parallel_assertions.svh"
+`endif
 endmodule
 
 `default_nettype wire

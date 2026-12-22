@@ -64,9 +64,8 @@ task automatic jtag_checks;
     end
 endtask
 
-reg ps2_active=0, ow_active=0;
+reg ow_active=0;
 always @(negedge clk) begin
-    if (ps2_active && oe!==0) $fatal(1,"PS/2 receiver drove a pin");
     if (ow_active && ((oe & 'hfe)!==0 || (oe & pin_out)!==0))
         $fatal(1,"1-Wire open-drain violation");
 end
@@ -77,7 +76,6 @@ task automatic ps2_frame(input [7:0] data, input integer half_us, input integer 
     begin
         frame={1'b1,~^data,data,1'b0};
         if (flip>=0) frame[flip]=!frame[flip];
-        peer='hff; wr(1,2);
         for (k=0;k<11;k=k+1) begin
             peer[0]=frame[k]; ticks(half_us*MHZ);
             peer[1]=0; ticks(half_us*MHZ); peer[1]=1;
@@ -93,16 +91,27 @@ endtask
 
 task automatic ps2_checks;
     begin
-        ps2_active=1;
+        rx_active=1;
         load_image("ps2_rx.hex",0,255);
-        ps2_frame(8'h1c,30,-1);
-        ps2_frame(8'h5a,50,-1);
-        ps2_frame(8'h00,32,0);
-        ps2_frame(8'hf0,35,9);
-        ps2_frame(8'ha7,40,10);
-        wr16('hb,100); wr(1,2); finish_run(5); check_reg('hf,0);
-        ps2_active=0;
-        $display("PASS PS/2 data, odd parity, start, stop and timeout at %0d MHz",MHZ);
+        start_rx(1,0,0); ps2_frame(8'h5a,50,-1);
+        start_rx(1,0,3000*MHZ); ps2_frame(8'h1c,30,-1);
+        start_rx(1,0,0); ps2_frame(8'h00,32,0);
+        start_rx(1,0,0); ps2_frame(8'hf0,35,9);
+        start_rx(1,0,0); ps2_frame(8'ha7,40,10);
+        start_rx(1,1,10); ps2_frame(8'h81,30,-1);
+        // Send the start bit and one data bit, then stop clocking.
+        wr16('hb,80*MHZ);
+        start_rx(1,0,100*MHZ);
+        peer[0]=0; ticks(30*MHZ); peer[1]=0; ticks(30*MHZ);
+        peer='hff; ticks(30*MHZ); peer[1]=0; ticks(30*MHZ);
+        peer='hff;
+        if (uo[5]!==1) $fatal(1,"PS/2 stopped before the missing clock");
+        finish_run(5); check_reg('hf,0);
+        start_rx(1,0,0); ps2_frame(8'h33,30,-1);
+        abort_rx(1);
+        start_rx(1,0,0); ps2_frame(8'hcc,30,-1);
+        rx_active=0;
+        $display("PASS PS/2 idle, low at start, parity, framing, mid-frame timeout and abort recovery at %0d MHz",MHZ);
     end
 endtask
 

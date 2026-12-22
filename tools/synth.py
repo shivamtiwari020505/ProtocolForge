@@ -51,7 +51,7 @@ clean
 read_liberty -lib -ignore_miss_func {lib}
 check -assert
 stat -liberty {lib}
-write_verilog -noattr -noexpr -nodec {prefix}.v
+write_verilog -noattr -noexpr -nodec -simple-lhs {prefix}.v
 """
     (build / "load.constr").write_text("set_driving_cell sg13cmos5l_buf_2\nset_load 10\n")
     (ROOT / (prefix + ".ys")).write_text(script)

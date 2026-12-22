@@ -80,6 +80,18 @@ async def send_uart(dut, pin, data, period):
         await ClockCycles(dut.clk, period, rising=False)
 
 
+async def check_idle_poll(chip):
+    # Running out of host polls must leave the same receiver listening.
+    try:
+        await chip.exchange(polls=1)
+    except OSError as error:
+        assert "poll limit" in str(error)
+    else:
+        raise AssertionError("idle receiver returned a frame")
+    assert chip.last_report is None
+    assert await chip.read(2) & 0x10 and await chip.read(3) == 0
+
+
 async def i2c_peer(dut, pins, address, register, reply, nack=False):
     """Resolve SDA/SCL pull-ups and check the transmitted address and register."""
     sda, scl = pins
@@ -166,16 +178,19 @@ async def check_profiles(dut, chip):
         else:
             assert not nack and data == 0xb7
         await peer
+    dut.uio_in.value = 255
     await chip.select("UART", direction="rx", pins=(2,))
-    await chip.start()
+    await check_idle_poll(chip)
     try:
         await chip.select("SPI")
     except RuntimeError:
         assert chip.selected == "UART" and await chip.read(2) & 16
     else:
         raise AssertionError("profile switch interrupted an active receiver")
-    await chip.write(1, 3)
-    assert (await chip.wait())["cause"] == 2
+    await send_uart(dut, 2, 0x35, 347)
+    report = await chip.wait()
+    assert report["cause"] == 1 and report["rx"] == b"\x35"
+    assert int(dut.uio_oe.value) == 0
     peer = cocotb.start_soon(send_uart(dut, 2, 0xa6, 347))
     assert await chip.exchange() == b"\xa6"
     await peer
@@ -185,6 +200,9 @@ async def check_profiles(dut, chip):
     assert await chip.exchange() == b"\xff"*4
     await chip.select("PS/2", pins=(3, 2))
     assert await chip.read(9) == 0 and await chip.read(10) == 255
+    await check_idle_poll(chip)
+    await chip.write(1, 3)
+    assert (await chip.wait())["cause"] == 2 and int(dut.uio_oe.value) == 0
     await chip.select("RETRY", pins=(7, 0, 1))
     assert await chip.read(9) == 0x82 and await chip.read(10) == 0x81
     await chip.select("PULSE", pins=(1,))

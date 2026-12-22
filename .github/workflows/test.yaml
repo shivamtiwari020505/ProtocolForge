@@ -4,6 +4,26 @@ on:
     branches: [main]
   workflow_dispatch:
 jobs:
+  formal:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: YosysHQ/setup-oss-cad-suite@v4
+        with:
+          version: '2026-07-20'
+      - name: Prove engine safety and check the response window
+        shell: bash
+        run: |
+          yosys -V
+          yosys -s formal/prove.ys | tee "$RUNNER_TEMP/formal.log"
+          grep -F 'Induction step proven: SUCCESS!' "$RUNNER_TEMP/formal.log"
+          grep -F 'SAT proof finished - no model found: SUCCESS!' "$RUNNER_TEMP/formal.log"
+      - name: Prove compatibility with the original engine
+        shell: bash
+        run: |
+          yosys -s formal/legacy.ys | tee "$RUNNER_TEMP/legacy.log"
+          grep -F 'SAT proof finished - no model found: SUCCESS!' "$RUNNER_TEMP/legacy.log"
+
   test:
     runs-on: ubuntu-26.04
     steps:
@@ -29,6 +49,9 @@ jobs:
       - name: Run reference and pin regressions
         run: |
           python tools/check_isa.py
+          python test/test_parallel.py
+          python test/test_programs.py
+          python tools/check_programs.py
           python tools/run_rtl.py
           python tools/run_rtl.py --simulate-60 --seed 60
           python test/test_characterize.py
@@ -56,3 +79,5 @@ jobs:
             test/tb.fst
             test/results.xml
             test/output/*
+            build/programs/first.json
+            build/programs/reduced.json

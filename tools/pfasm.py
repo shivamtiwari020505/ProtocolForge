@@ -8,9 +8,11 @@ ROWS = (
     ("IRQ", "0000 0000 0000 0011"),
     ("RET", "0000 0000 0000 0100"),
     ("SET", "0001 v000 mmmmmmmm"),
+    ("WRITE", "0001 0100 mmmmmmmm"),
     ("DIR", "0010 v000 mmmmmmmm"),
     ("OUT", "0011 bppp 00000000"),
     ("IN", "0100 bppp 00000000"),
+    ("SAMPLE", "0100 0000 00000001"),
     ("DELAY", "0101 dddddddddddd"),
     ("WAIT", "0110 ssppp 0000000"),
     ("JMP", "0111 ccccc aaaaaaa"),
@@ -52,7 +54,7 @@ def encode(op, args, labels, size, pins=None):
         return int(arg, 0)
 
     f = {}
-    if op in ("HALT", "PULL", "PUSH", "IRQ", "RET"):
+    if op in ("HALT", "PULL", "PUSH", "IRQ", "RET", "SAMPLE"):
         if args:
             raise ValueError(f"unexpected operands: {args}")
     elif op in ("SET", "DIR"):
@@ -61,11 +63,11 @@ def encode(op, args, labels, size, pins=None):
     elif op in ("IN", "OUT"):
         pin, order = args
         f.update(p=num(pin), b=["MSB", "LSB"].index(order))
-    elif op in ("DELAY", "WATCH", "CAP", "CALL"):
+    elif op in ("DELAY", "WATCH", "WRITE", "CAP", "CALL"):
         (a,) = args
         if op == "DELAY":
             f["d"] = num(a) - 1
-        elif op == "WATCH":
+        elif op in ("WATCH", "WRITE"):
             f["m"] = num(a)
         elif op == "CAP":
             f["k"] = num(a)

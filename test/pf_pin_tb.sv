@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// All DUT stimulus and checks use external pins, also on a mapped netlist.
+// All stimulus uses external pins. The +programs mode also reads internal
+// state at RTL. The pin regression works on mapped netlists.
 `timescale 1ns/1ps
 `default_nettype none
 module pf_pin_tb #(parameter integer MHZ = 40);
@@ -209,16 +210,55 @@ module pf_pin_tb #(parameter integer MHZ = 40);
             finish_run(1); check_time(UART_END); check_reg(4,12);
         end
     endtask
-    task automatic uart_rx(input [7:0] value, input bit bad_stop, input integer period);
+    // Both receivers must see idle high before interpreting a low sample.
+    reg rx_active=0;
+    always @(negedge clk)
+        if (rx_active && oe!==0) $fatal(1,"receiver drove a pin");
+
+    task automatic start_rx(input integer pin, input bit initially_low, input integer idle);
+        begin
+            peer='hff;
+            peer[pin]=!initially_low;
+            wr(1,2);
+            if (initially_low) begin
+                ticks(12*UART_BIT);
+                peer[pin]=1;
+            end
+            if (idle) ticks(idle);
+            if (uo[5:4]!==2'b10)
+                $fatal(1,"receiver stopped or interrupted before start on P%0d, idle=%0d",pin,idle);
+        end
+    endtask
+    task automatic abort_rx(input integer pin);
+        begin
+            start_rx(pin,0,12);
+            wr(1,3); finish_run(2); check_reg('hf,0);
+        end
+    endtask
+    task automatic uart_rx(input integer pin, input [7:0] value, input bit bad_stop,
+                           input integer period);
         integer n;
         begin
-            peer = 'hff; wr(1,2); ticks(12);
-            peer[1] = 0; ticks(period);
-            for(n=0;n<8;n=n+1) begin peer[1]=value[n]; ticks(period); end
-            peer[1] = !bad_stop; ticks(period); peer[1]=1;
+            peer[pin] = 0; ticks(period);
+            for(n=0;n<8;n=n+1) begin peer[pin]=value[n]; ticks(period); end
+            peer[pin] = !bad_stop; ticks(period); peer[pin]=1;
             finish_run(1);
             if (bad_stop) begin check_reg(2,8'h2d); check_reg('hf,0); end
-            else begin check_reg(2,8'h26); check_reg(14,value); end
+            else begin check_reg(2,8'h26); check_reg('hf,1); check_reg(14,value); end
+        end
+    endtask
+    task automatic uart_rx_checks(input string file_name, input integer pin);
+        begin
+            rx_active=1;
+            load_image(file_name,0,255);
+            start_rx(pin,0,0); uart_rx(pin,8'hc3,0,UART_BIT-3*MHZ/20);
+            start_rx(pin,0,3000*MHZ); uart_rx(pin,8'h35,0,UART_BIT+3*MHZ/20);
+            start_rx(pin,0,12); uart_rx(pin,0,1,UART_BIT);
+            start_rx(pin,1,UART_BIT); uart_rx(pin,8'ha5,0,UART_BIT);
+            abort_rx(pin);
+            start_rx(pin,0,0); uart_rx(pin,8'h81,0,UART_BIT);
+            rx_active=0;
+            $display("PASS UART RX P%0d, 3 ms idle, low at start, baud mismatch, framing and abort recovery",pin);
         end
     endtask
     task automatic spi_check(input integer mode, input integer lsb);
@@ -256,10 +296,9 @@ module pf_pin_tb #(parameter integer MHZ = 40);
         begin
             load_image("uart_tx.hex",1,0);
             uart_tx(8'ha6); uart_tx(0); uart_tx(255);
-            load_image("uart_rx.hex",0,255);
-            uart_rx(8'hc3,0,UART_BIT-3*MHZ/20); uart_rx(8'h35,0,UART_BIT+3*MHZ/20);
-            uart_rx(0,1,UART_BIT);
-            $display("PASS UART %0d clocks/bit, RX baud mismatch and framing error",UART_BIT);
+            $display("PASS UART TX %0d clocks/bit",UART_BIT);
+            uart_rx_checks("uart_rx.hex",1);
+            uart_rx_checks("uart_rx_p7.hex",7);
             for(m=0;m<4;m=m+1) begin spi_check(m,0); spi_check(m,1); end
             $display("PASS SPI modes 0-3, both bit orders, %0d clocks per half cycle",MHZ/2);
         end
@@ -430,14 +469,16 @@ module pf_pin_tb #(parameter integer MHZ = 40);
 
     `include "protocol_checks.svh"
     `include "response_checks.svh"
+    `include "parallel_checks.svh"
 
 `ifndef MAPPED
+    `include "program_checks.svh"
     reg [15:0] probe_word;
     wire is_legal;
     reg expected_legal [0:65535];
     pf_decode probe_decode (.word(probe_word), .legal(is_legal));
     integer code;
-    initial begin
+    initial if (!$test$plusargs("programs")) begin
         $readmemb("legal.mem",expected_legal);
         for(code=0;code<65536;code=code+1) begin
             probe_word=code; #0.01;
@@ -451,7 +492,17 @@ module pf_pin_tb #(parameter integer MHZ = 40);
             $dumpfile("pins.vcd");
             $dumpvars(1,pf_pin_tb);
         end
+`ifndef MAPPED
+        if ($test$plusargs("programs")) begin
+            program_checks();
+            $finish;
+        end
+`endif
         reset_chip();
+        if ($test$plusargs("bus")) begin
+            bus_checks();
+            $finish;
+        end
         if ($test$plusargs("measure")) begin
             measure_responses();
             $finish;
@@ -465,6 +516,7 @@ module pf_pin_tb #(parameter integer MHZ = 40);
         ps2_checks();
         onewire_checks();
         window_checks();
+        bus_checks();
         $display("PASS ProtocolForge pins, %0d reads, %0d writes",reads,writes);
         $finish;
     end

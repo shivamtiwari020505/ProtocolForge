@@ -12,8 +12,10 @@ module pf_decode (
     always @* begin
         case (word[15:12])
             4'h0: legal = word[11:0] <= 12'd4;
-            4'h1, 4'h2: legal = word[10:8] == 0;
-            4'h3, 4'h4, 4'hd: legal = word[7:0] == 0;
+            4'h1: legal = word[10:8] == 0 || word[11:8] == 4'h4; // SET, WRITE
+            4'h2: legal = word[10:8] == 0;
+            4'h3, 4'hd: legal = word[7:0] == 0;
+            4'h4: legal = word[7:0] == 0 || word[11:0] == 12'h001; // IN, SAMPLE
             4'h5: legal = 1;
             4'h6: legal = word[6:0] == 0;
             4'h7: legal = cond != 7 && cond <= 28;

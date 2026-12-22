@@ -1,0 +1,27 @@
+# Same exchange on the original engine. The input must stay stable through
+# eight consecutive INs and the four output bits change on successive clocks.
+PULL
+OUT 0,LSB
+OUT 1,LSB
+OUT 2,LSB
+OUT 3,LSB
+DIR 0x0f,1
+DELAY 2
+read: IN 7,MSB
+IN 6,MSB
+IN 5,MSB
+IN 4,MSB
+IN 3,MSB
+IN 2,MSB
+IN 1,MSB
+IN 0,MSB
+PUSH
+JMP TXEMPTY,done
+PULL
+OUT 0,LSB
+OUT 1,LSB
+OUT 2,LSB
+OUT 3,LSB
+DELAY 1
+JMP AL,read
+done: HALT

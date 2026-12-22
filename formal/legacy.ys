@@ -1,0 +1,19 @@
+# Prove one-step equivalence for arbitrary paired states and inputs, including
+# stalls and interrupts. Every flop exposes its D, Q, clock and reset ports.
+# Reference sources from the previous 40 MHz design, revision d6dfc95.
+read_verilog formal/legacy/pf_decode.v formal/legacy/pf_engine.v
+prep -top pf_engine -flatten
+expose pf_engine/legal
+expose -evert-dff
+rename pf_engine baseline
+design -stash original
+
+read_verilog src/pf_decode.v src/pf_engine.v
+prep -top pf_engine -flatten
+expose pf_engine/legal
+expose -evert-dff
+design -copy-from original baseline
+miter -equiv -make_outputs -flatten baseline pf_engine compatible
+hierarchy -top compatible
+opt_clean
+sat -verify -set gold_legal 1 -prove trigger 0 -show-inputs -timeout 25

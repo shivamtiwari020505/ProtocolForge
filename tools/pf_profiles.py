@@ -85,7 +85,9 @@ def _uart(clock, baudrate=115200, direction="tx"):
     if abs(clock - period*baudrate)*100 > 2*period*baudrate:
         raise ValueError("UART rounding error exceeds 2 percent")
     if direction == "rx":
-        code = f"""WAIT 1,FALL
+        # Qualify the first low with idle high, even when armed mid-low.
+        code = f"""idle: JMP LO1,idle
+start: JMP HI1,start
 {_delay(period//2-1)}
 JMP HI1,bad
 LDI X,8
