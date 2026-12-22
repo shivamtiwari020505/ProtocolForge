@@ -18,7 +18,8 @@ Each example uses the same silicon. Load one image at a time. The masks below ar
 | [UART TX](examples/uart_tx.pfasm) / [RX](examples/uart_rx.pfasm) | P0 TX or P1 RX | 01 / 00 or 00 / FF | One byte, 115200 baud, 8N1 |
 | [SPI mode 0](examples/spi0.pfasm) / [mode 1](examples/spi1.pfasm) | P0 SCK, P1 MOSI, P2 CS, P3 MISO | 07 / 00 | Exchange one byte at 1 MHz. The regression also generates modes 2 and 3 and both bit orders. |
 | [I²C controller](examples/i2c_read.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Read ADXL345 register 0 with repeated START and clock stretching |
-| [I²C target](examples/retry.pfasm) | P0 SDA, P1 SCL, P2 marker | 05 / 03 | Reject the first probe and time the retry |
+| [I²C register target](examples/i2c_target.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Emulate one register, inject a NACK, hold SCL low, alter the reply or time a retry |
+| [I²C retry probe](examples/retry.pfasm) | P0 SDA, P1 SCL, P2 marker | 05 / 03 | Reject the first probe and time the retry while driving a marker |
 | [JTAG IDCODE](examples/jtag_idcode.pfasm) | P0 TCK, P1 TMS, P2 TDI, P3 TDO | 07 / 00 | Reset one TAP that selects IDCODE by default. Return four bytes, least significant first. |
 | [PS/2 receiver](examples/ps2_rx.pfasm) | P0 data, P1 clock | 00 / FF | Receive one frame. Reject bad start, parity or stop bits. A missing clock can trigger WAIT timeout. |
 | [1-Wire Read ROM](examples/onewire_rom.pfasm) | P0 DQ with pull-up | 01 / 01 | Check presence during reset recovery, then read eight raw bytes from a single device. Verify the checksum separately. |
@@ -75,11 +76,36 @@ Only one profile runs at a time. `select()` checks the options and pin assignmen
 | `UART` | Send 1–8 bytes with `exchange(data)` or select `direction="rx"` and receive one byte with `exchange()`. Both use 8N1. |
 | `SPI` | `exchange(data)` returns 1–8 bytes with CS held low throughout. Modes 0–3 support both bit orders. Set `lsb_first=True` for LSB first. The maximum clock is 2 MHz at 40 MHz. |
 | `I2C` | `i2c_read_register(address, register)` takes a 7-bit address and an 8-bit register index. Choose 100,000 or 400,000 Hz nominal. Synchronization, instruction timing and clock stretching can lower the bus rate. |
+| `I2C_TARGET` | Select an address and register, then call `arm_i2c_target(value)` before the controller starts. Read the outcome with `wait()`. |
 | `JTAG`, `PS/2`, `1-Wire`, `RETRY`, `PULSE` | Call `exchange()` to run the corresponding example once with its drive masks and timing window. |
 
 Each high-level exchange clears the queues and trace before starting. Inspect `chip.last_report` after a completed run, including an I²C NACK or UART framing error that raises `OSError`. Read any trace records before starting another exchange.
 
 The SPI test uses a simulated [TCAN4550-Q1](https://www.ti.com/lit/ds/symlink/tcan4550-q1.pdf) that responds to a mode 0, MSB-first register read. The eight-byte transaction reads `DEVICE_ID1` at address zero. CAN and CAN FD communication require additional controller setup and are outside this test.
+
+### Emulate an I²C sensor register
+
+Use an idle bus with pull-ups and a separate controller. The [93-word target](examples/i2c_target.pfasm) handles a write address, one register index, repeated START, read address, one reply byte, controller NACK and STOP. It serves one request per arm. It waits for the initial START until aborted. A mismatched address or register ends the run with the pins released and USER set. This profile is intended for a controlled test bus.
+
+```python
+await chip.select("I2C_TARGET", address=0x53, register=0, pins=(0, 1))
+await chip.arm_i2c_target(0xE5, stretch_us=18, xor_mask=0x01)
+# Have the controller read register 0. It should receive 0xE4.
+report = await chip.wait(polls=40000)
+trace = await chip.read_trace()
+```
+
+Re-arm with new options to vary the fault without reloading firmware. The three TX bytes are the NACK policy, SCL hold in microseconds and final reply byte. The driver applies the XOR mask before queuing the reply. The 0–255 µs hold overlaps the controller's low phase, so the added bus delay can be shorter. At 40 MHz the two hold trace tags for 18 µs are 720 clocks apart.
+
+| `nack` | Policy byte | Target behavior |
+|---|---|---|
+| `None` | 0 | Serve the read normally |
+| `"address"`, `"register"`, `"read_address"` | 1, 2, 3 | Withhold ACK on that byte and wait for STOP |
+| `"retry"` | 4 | Reject the first address. After STOP, serve one matching retry only if START falls inside the configured window. |
+
+Pass `retry_window=(minimum, maximum, expiry)` to `select()` in clocks. The default is `(200, 800, 1200)`. Age zero is one clock after sampled STOP. The checker classifies the first SDA falling edge with SCL high. Results 2, 3, 4 and 5 mean early, in-window, late and missing. Inspect `report["result"]`, `report["age"]` and `report["rx"]` for the decision, delay and received bytes. A successful retry at the default address returns `A6 A6 00 A7` in RX.
+
+`read_trace()` drains records with `timestamp` (24-bit clocks), `pins` and `tag`. Hex tags 41, 42, 43, 44, 45, 46 and E6 mark intentional NACK, SCL hold start, hold end, STOP, rejected or missing retry, accepted retry and unexpected input. A host poll timeout leaves a running target armed. To abort while RUN is set, use `await chip.write(1, 3)`.
 
 ## Run the I²C retry test
 
@@ -112,6 +138,8 @@ The [assembler](tools/assemble.py) writes each word low byte first. Use `--sourc
 `DELAY_US duration[,overhead]` rounds decimal microseconds to the nearest clock, subtracts the specified instruction overhead and emits one ordinary `DELAY` word. The result must fit 1–4,096 clocks. For example, `DELAY_US 6,1` emits 239 clocks at 40 MHz and 359 at 60 MHz. The preceding pin write supplies the remaining clock. Set `--clock-mhz` when assembling for a different simulation frequency. Raw `DELAY`, window registers and retry ages stay in clocks.
 
 ## Verification
+
+Run `python tools/check_isa.py --sweep` to cover all 256 reply values with and without stretching at both I²C rates and both clock settings. With the packages in `test/requirements.txt`, `python tools/run_cocotb.py` connects two simulated chips as controller and target. An independent controller also verifies the target through its external pins at RTL and gate level, including retries at ages 199, 200, 800 and 801.
 
 The RTL regression checks all 65,536 instruction encodings, loads and reads back programs over the host link, then exercises the six protocols and pulse classifier through the external pins. Each run compares 256 seeded input streams with the reference model, checking the first qualifying edge, response age, sampled pins, trace occupancy and overflow. Use `--seed` to reproduce a run.
 

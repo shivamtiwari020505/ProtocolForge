@@ -1,0 +1,107 @@
+# One repeated-START register read. SDA P0, SCL P1, ALLOW=OD=03.
+# TX = NACK policy (0 normal, 1 address, 2 index, 3 read address,
+# 4 first address then time a retry), SCL hold in us, reply byte.
+# RX records received bytes in order, including any rejected byte.
+SET 3,1
+DIR 3,1
+PULL
+WAIT 1,HIGH
+WAIT 0,HIGH
+# Idle can last longer than a 16-bit WAIT. ABORT stops an armed target.
+listen: JMP HI0,listen
+JMP LO1,bad
+address: CALL receive
+match_write: CMP I,0xA6
+PUSH
+JMP NE,bad
+CMP O,1
+JMP EQ,nack
+CMP O,4
+JMP EQ,nack
+CALL ack
+CALL receive
+match_register: CMP I,0x00
+PUSH
+JMP NE,bad
+CMP O,2
+JMP EQ,nack
+CALL ack
+WAIT 1,HIGH
+WAIT 0,FALL
+JMP LO1,bad
+CALL receive
+match_read: CMP I,0xA7
+PUSH
+JMP NE,bad
+CMP O,3
+JMP EQ,nack
+CALL ack
+
+# Load the first data bit while SCL is low. Only CMP changes the Z flag.
+PULL
+MOV X,O
+CMP O,0
+PULL
+LDI Y,8
+OUT 0,MSB
+JMP EQ,sample
+# Hold SCL for exactly X microseconds, overlapping the controller's low
+# phase. The first iteration includes SET, CAP, JMP and LOOP.
+SET 2,0
+CAP 0x42
+DELAY_US 1,4
+JMP AL,count
+hold: DELAY_US 1,1
+count: LOOP X,hold
+SET 2,1
+CAP 0x43
+sample: WAIT 1,RISE
+WAIT 1,FALL
+LOOP Y,next
+SET 1,1
+WAIT 1,RISE
+JMP LO0,bad
+WAIT 1,FALL
+WAIT 1,RISE
+stop: WAIT 0,RISE
+JMP LO1,bad
+CAP 0x44
+HALT
+next: OUT 0,MSB
+JMP AL,sample
+
+# Leave SDA released for the ninth clock and wait for STOP.
+nack: CAP 0x41
+WAIT 1,RISE
+JMP LO0,bad
+WAIT 1,FALL
+WAIT 0,LOW
+WAIT 1,HIGH
+CMP O,4
+JMP NE,stop
+WAIT 0,RISE
+# Match a new START only while SCL is high. Age zero is the ARM
+# instruction, one clock after the sampled STOP.
+ARM 0,FALL,1,1
+poll: JMP BUSY,poll
+JMP PASS,retry
+CAP 0x45
+HALT
+retry: CAP 0x46
+LDI O,0
+JMP AL,address
+
+bad: CAP 0xE6
+IRQ
+HALT
+receive: LDI X,8
+bit: WAIT 1,RISE
+IN 0,MSB
+WAIT 1,FALL
+LOOP X,bit
+RET
+ack: SET 1,0
+WAIT 1,RISE
+WAIT 1,FALL
+SET 1,1
+RET

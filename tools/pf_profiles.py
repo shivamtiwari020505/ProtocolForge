@@ -145,6 +145,30 @@ def _i2c(frequency=100_000):
     return "\n".join(lines)
 
 
+def _i2c_target(address=0x53, register=0, retry_window=(200, 800, 1200)):
+    if type(address) is not int or not 8 <= address <= 0x77:
+        raise ValueError("expected a non-reserved 7-bit I2C address")
+    if type(register) is not int or not 0 <= register <= 255:
+        raise ValueError("expected an 8-bit register index")
+    if (not isinstance(retry_window, (tuple, list)) or len(retry_window) != 3 or
+            any(type(t) is not int for t in retry_window) or
+            not 1 <= retry_window[0] <= retry_window[1] <= retry_window[2] <= 65535):
+        raise ValueError("expected 1 <= minimum <= maximum <= expiry <= 65535 clocks")
+    # Specialize only the three named byte comparisons. The example is also
+    # directly assemblable at its default address and register.
+    match = {"match_write": address << 1, "match_register": register,
+             "match_read": (address << 1) | 1}
+    lines = _example("i2c_target").split("\n")
+    for i, line in enumerate(lines):
+        label = line.split(":", 1)[0]
+        if label in match:
+            lines[i] = "%s: CMP I,%d" % (label, match.pop(label))
+    if match:
+        raise ValueError("missing I2C target comparisons")
+    return "\n".join(lines), {"address": address, "register": register,
+                              "retry_window": tuple(retry_window)}
+
+
 def profile(protocol, *, pins=None, clock_mhz=40, **options):
     """Compile before touching the bus. A pin tuple follows the signal order in README."""
     if type(clock_mhz) is not int or clock_mhz not in (40, 60):
@@ -171,6 +195,10 @@ def profile(protocol, *, pins=None, clock_mhz=40, **options):
         code = _i2c(**options)
         logical, allow, od = (0, 1), 3, 3
         settings = {"frequency": options.get("frequency", 100_000)}
+    elif name == "I2C_TARGET":
+        code, settings = _i2c_target(**options)
+        logical, allow, od = (0, 1), 3, 3
+        window = settings["retry_window"]
     else:
         fixed = {
             "JTAG": ("jtag_idcode", (0, 1, 2, 3), 7, 0, None),

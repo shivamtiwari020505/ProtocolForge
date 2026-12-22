@@ -115,9 +115,7 @@ class ProtocolForge:
         settings.update(name=config["name"], pins=config["pins"], words=len(config["image"])//2)
         return settings
 
-    async def _run_profile(self, tx, polls):
-        if type(polls) is not int or polls < 1:
-            raise ValueError("polls must be positive")
+    async def _start_profile(self, tx):
         if await self.read(2) & 0x10:
             raise RuntimeError("program is already running")
         # Each high-level exchange owns its queues. A NACK or timed-out
@@ -128,8 +126,12 @@ class ProtocolForge:
         for value in tx:
             await self.write(13, value)
         await self.start()
+
+    async def _run_profile(self, tx, polls):
+        if type(polls) is not int or polls < 1:
+            raise ValueError("polls must be positive")
+        await self._start_profile(tx)
         report = await self.wait(polls)
-        self.last_report = report
         if report["cause"] != 1 or report["status"] & 8:
             raise OSError("transaction failed, inspect last_report")
         return report["rx"]
@@ -140,6 +142,8 @@ class ProtocolForge:
             raise RuntimeError("select a profile first")
         if self.selected == "I2C":
             raise ValueError("use i2c_read_register(address, register)")
+        if self.selected == "I2C_TARGET":
+            raise ValueError("use arm_i2c_target(value) followed by wait()")
         if not isinstance(data, (bytes, bytearray)):
             raise ValueError("expected bytes or bytearray")
         if self._profile["accepts_tx"]:
@@ -163,6 +167,43 @@ class ProtocolForge:
         if len(rx) != 1:
             raise OSError("missing I2C register data")
         return rx[0]
+
+    async def arm_i2c_target(self, value, *, nack=None, stretch_us=0, xor_mask=0):
+        """Arm one register read on an idle bus. Start the controller after this returns.
+
+        nack selects the address, register or read_address byte. With "retry",
+        NACK the first address and service one in-window retry after STOP.
+        The target holds SCL low for stretch_us before the first data bit is
+        sampled. The transmitted value is value XOR xor_mask. Use wait() for
+        the received bytes, checker result and age, then read_trace() for tags.
+        """
+        if self.selected != "I2C_TARGET":
+            raise RuntimeError("select I2C_TARGET first")
+        policies = (None, "address", "register", "read_address", "retry")
+        if nack not in policies:
+            raise ValueError("invalid NACK policy")
+        if any(type(n) is not int or not 0 <= n <= 255 for n in (value, stretch_us, xor_mask)):
+            raise ValueError("value, stretch_us and xor_mask must be integers in 0..255")
+        await self._start_profile((policies.index(nack), stretch_us, value ^ xor_mask))
+        # Allow initialization to reach the START listener even on a fast host.
+        await self.read(2)
+
+    async def read_trace(self):
+        """Drain complete trace records after a run. Status bit 7 reports overflow."""
+        if await self.read(2) & 0x10:
+            raise RuntimeError("wait for the program to stop before reading the trace")
+        level = await self.read(16)
+        if level >> 4:
+            raise RuntimeError("partial trace record, finish reading it before draining")
+        records = []
+        for _ in range(level & 15):
+            stamp = await self.read(17)
+            stamp |= (await self.read(17)) << 8
+            stamp |= (await self.read(17)) << 16
+            pins = await self.read(17)
+            tag = await self.read(17)
+            records.append({"timestamp": stamp, "pins": pins, "tag": tag})
+        return records
 
     async def tcan_read32(self, address):
         """Read one TCAN4550-Q1 SPI register. This does not start CAN traffic."""
@@ -193,5 +234,6 @@ class ProtocolForge:
         rx = bytearray()
         for _ in range(count):
             rx.append(await self.read(14))
-        return {"cause": cause, "status": status, "result": result,
-                "age": age, "pins": pins, "rx": bytes(rx)}
+        self.last_report = {"cause": cause, "status": status, "result": result,
+                            "age": age, "pins": pins, "rx": bytes(rx)}
+        return self.last_report

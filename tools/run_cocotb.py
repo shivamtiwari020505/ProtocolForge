@@ -26,7 +26,8 @@ def main():
     else:
         files = [ROOT / f for f in sources()]
     files.append(ROOT / "test" / "tb.v")
-    runner.build(sources=files, hdl_toplevel="tb", build_dir=work, always=True)
+    runner.build(sources=files, hdl_toplevel="tb", build_dir=work, always=True,
+                 defines={"GL_TEST": 1} if args.netlist else {})
     report = runner.test(hdl_toplevel="tb", test_module="test", build_dir=work, seed=19)
     if get_results(report) != (1, 0):
         raise SystemExit(f"Unexpected test result, see {report}")

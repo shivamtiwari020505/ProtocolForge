@@ -325,16 +325,17 @@ def check_spi():
             assert e.stop == "HALT" and e.rx == [0x9B]
 
 
-def check_profiles():
-    def words(config):
-        data = config["image"]
-        return [lo | (hi << 8) for lo, hi in zip(data[::2], data[1::2])]
+def profile_words(config):
+    data = config["image"]
+    return [lo | (hi << 8) for lo, hi in zip(data[::2], data[1::2])]
 
+
+def check_profiles():
     for mhz in (40, 60):
         clock = mhz * 1_000_000
         for name, example in (("JTAG", "jtag_idcode"), ("PS/2", "ps2_rx"),
                               ("1-Wire", "onewire_rom"), ("RETRY", "retry"), ("PULSE", "pulse")):
-            assert words(profile(name, clock_mhz=mhz)) == assemble(PROGRAMS[example], clock_mhz=mhz)
+            assert profile_words(profile(name, clock_mhz=mhz)) == assemble(PROGRAMS[example], clock_mhz=mhz)
         # A slow UART bit spans more than one DELAY word.
         period = (clock + 4800)//9600
         frame = [0] + [bit(0x96, i) for i in range(8)] + [1]
@@ -344,7 +345,7 @@ def check_profiles():
             n = (e.t - 10)//period
             return (frame[n] if 0 <= n < 10 else 1) << 7
 
-        e = run(words(config), peer)
+        e = run(profile_words(config), peer)
         assert e.stop == "HALT" and e.rx == [0x96] and not e.user
         for half in (10, mhz//2):
             for mode in range(4):
@@ -353,7 +354,7 @@ def check_profiles():
                                      mode=mode, lsb_first=lsb)
                     for n in range(1, 9):
                         tx = b"\x96\x01\x3c\x00\x80\xa5\xff\x72"[:n]
-                        e = Engine(words(config), allow=config["allow"], od=config["od"], tx=tx)
+                        e = Engine(profile_words(config), allow=config["allow"], od=config["od"], tx=tx)
                         idle, phase = divmod(mode, 2)
                         start = None
                         sent = []
@@ -379,6 +380,48 @@ def check_profiles():
                                 sent.append(bit(e.p, 1))
                         assert sent == [bit(b, i if lsb else 7-i) for b in tx for i in range(8)]
                         assert e.stop == "HALT" and bytes(e.rx) == tx and not e.tx
+
+
+def check_i2c_target(sweep):
+    """Connect two engines with independent programs and two input sampling clocks."""
+    cases = 0
+    request = [0xa6, 0, 0xa7]
+    for mhz in (40, 60):
+        config = profile("I2C_TARGET", clock_mhz=mhz)
+        target = profile_words(config)
+        assert target == assemble(PROGRAMS["i2c_target"], clock_mhz=mhz)
+        replies = range(256) if sweep else (0, 0x80, 0xe5, 0xff)
+        for frequency in (100_000, 400_000):
+            ctrl = profile_words(profile("I2C", clock_mhz=mhz, frequency=frequency))
+            tests = [(0, hold, data) for hold in (0, 18) for data in replies]
+            tests += [(p, 0, 0xe5) for p in (1, 2, 3, 4)] + [(0, 1, 0), (0, 255, 0xff)]
+            for policy, hold, reply in tests:
+                a = Engine(ctrl, tx=request, allow=3, od=3)
+                b = Engine(target, tx=[policy, hold, reply], allow=config["allow"],
+                           od=config["od"], window=config["window"])
+                pipe = [255, 255]
+                driven = 0
+                for _ in range(50000):
+                    assert not (a.oe & a.p or b.oe & b.p)
+                    driven += bit(b.oe, 1)
+                    pipe.append(255 & ~(a.oe | b.oe))
+                    pins = pipe.pop(0)
+                    if not a.stop:
+                        a.tick(pins)
+                    if not b.stop:
+                        b.tick(pins)
+                    if a.stop and b.stop:
+                        break
+                assert a.stop == b.stop == "HALT" and not a.oe and not b.oe
+                assert a.user == bool(policy) and not b.user and not b.ovf
+                assert a.rx == ([] if policy else [reply]), (frequency, hold, reply, a.rx)
+                assert b.rx == request[:{0: 3, 1: 1, 2: 2, 3: 3, 4: 1}[policy]]
+                assert b.result == ("MISS" if policy == 4 else "IDLE")
+                assert driven == hold * mhz
+                if hold:
+                    assert b.trace[1][0] - b.trace[0][0] == driven
+                cases += 1
+    print(f"PASS: {cases} I2C target cases, NACK stages, retry expiry and exact SCL holds")
 
 
 def check_read(stretch=0, nack=False, stuck=False, vectors=None):
@@ -540,7 +583,7 @@ def main():
         raise SystemExit("Run without -O to enable checks.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adxl-model", type=Path, help="optional adxl345_i2c_model.sv for Icarus replay")
-    parser.add_argument("--sweep", action="store_true", help="exercise every retry age from 1 through END+1")
+    parser.add_argument("--sweep", action="store_true", help="exercise every retry age and I2C reply byte")
     args = parser.parse_args()
     check_contract()
     reserved = DECODE.count(None)
@@ -558,6 +601,7 @@ def main():
     check_read(nack=True)
     check_read(stuck=True)
     print(f"PASS: I2C read ID, HALT at T={normal}, stretch +720, NACK, stuck SCL")
+    check_i2c_target(args.sweep)
     words = assemble(PROGRAMS["retry"])
     digest = sha256(b"".join(w.to_bytes(2, "little") for w in words)).hexdigest()
     print("Retry binary SHA-256:", digest)

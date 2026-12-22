@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from check_isa import PROGRAMS, assemble
 from protocolforge import ProtocolForge
 from profile_checks import check_profiles
+from target_checks import check_target
 
 
 async def edge(dut):
@@ -81,3 +82,4 @@ async def loader_uart_and_checker(dut):
     assert report["cause"] == 1 and report["result"] == 3
     assert report["age"] == 300 and report["rx"] == bytes([1])
     await check_profiles(dut, h)
+    await check_target(dut, h)
