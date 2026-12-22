@@ -31,6 +31,7 @@ jobs:
           python tools/check_isa.py
           python tools/run_rtl.py
           python tools/run_rtl.py --simulate-60 --seed 60
+          python test/test_characterize.py
 
       - name: Run tests
         run: |

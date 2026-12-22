@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ProtocolForge | Retry timing</title>
+<style>
+  :root { --ink:#142c38; --quiet:#46616b; --rule:#c7d6d9; --teal:#007869; --amber:#a94710 }
+  * { box-sizing:border-box }
+  body { margin:0; background:#f3f6f6; color:var(--ink); font:16px/1.5 system-ui,sans-serif }
+  main { max-width:1010px; margin:auto; padding:32px 20px }
+  header,section { margin-bottom:18px; padding:clamp(16px,3vw,32px); border-radius:12px }
+  header { background:#123342; color:white }
+  section { background:white; border:1px solid var(--rule) }
+  h1,h2,h3,p { margin:0 0 10px }
+  h1 { font-size:clamp(28px,4vw,42px); letter-spacing:-.035em; line-height:1.2 }
+  h2 { font-size:22px; letter-spacing:-.02em }
+  h3 { font-size:16px; margin-top:20px }
+  p,small { color:var(--quiet) }
+  header p { color:#daeaed }
+  header small { color:#94e3d3; text-transform:uppercase; letter-spacing:.12em; font-weight:650 }
+  a { color:#a8eee0; margin-right:18px }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums }
+  th,td { text-align:right; border-bottom:1px solid #e0e8ea; padding:9px 4px }
+  th:first-child,td:first-child { text-align:left }
+  tbody tr:last-child td { border-bottom:none }
+  .hw { color:var(--teal) }
+  .sw { color:var(--amber) }
+  input { width:100%; accent-color:var(--teal); margin:10px 0 }
+  button { background:#eef5f5; color:var(--ink); border:1px solid #b9cdcf; border-radius:6px;
+           margin:3px; padding:6px 11px; font:inherit; font-size:14px; cursor:pointer }
+  button:hover { background:#ddeae9 }
+  output { font-weight:650; font-variant-numeric:tabular-nums }
+  .strip { display:grid; height:24px; gap:1px; background:white }
+  .strip i { background:#13877a }
+  .strip i.miss { background:#d06421 }
+  .map { display:grid; grid-template-columns:70px 1fr 80px; gap:7px; align-items:center;
+         font:14px ui-monospace,monospace; margin:12px 0 }
+  .map span:nth-child(3n) { text-align:right }
+  #detail { margin-top:10px; padding:10px 14px; background:#eef5f5; border-radius:6px }
+  [hidden] { display:none }
+  @media(max-width:570px) {
+    body { font-size:14px } main { padding:8px } table { font-size:13px }
+    .strip { gap:0 } .map { grid-template-columns:50px 1fr 55px; font-size:12px }
+    th,td { padding:8px 2px }
+  }
+</style>
+<main>
+  <header>
+    <small>ProtocolForge &nbsp; / &nbsp; 40 MHz</small>
+    <h1>Retry timing</h1>
+    <p id="run"></p>
+    <a href="trials.csv" download>Trial data (CSV)</a><a href="summary.json" download>Summary (JSON)</a>
+  </header>
+  <section>
+    <h2>Sustained I²C retries</h2>
+    <p>The target withholds the first ACK for address byte 0xA6. A second START must arrive
+       at age 200–800 inclusive. Age zero is one clock after sampled STOP. One clock is 25 ns.</p>
+    <table>
+      <thead><tr><th>Measurement</th><th class="hw">Checker</th><th class="sw">Polling</th></tr></thead>
+      <tbody id="metrics"></tbody>
+    </table>
+    <small>Timestamp errors exclude expiry. ACK delay starts at the retry START and includes the
+      controller sending the address. Both programs drive the same P2 marker with no host assistance.</small>
+    <h3>Inspect a retry</h3>
+    <label for="age">Injected age &nbsp; <output id="time" for="age"></output></label>
+    <input id="age" type="range" min="0" step="1">
+    <div id="jumps"></div>
+    <div id="detail" aria-live="polite"></div>
+    <small>The checker records the first qualifying falling edge. For polling, the recorded
+      observation is the SDA test reconstructed from its trace tag two clocks later.
+      Instruction counts come from the model. Each WAIT and DELAY counts once.</small>
+  </section>
+  <section>
+    <h2>Short-pulse stress test</h2>
+    <p>Before the valid retry at age 400, SDA briefly goes low while SCL is high.
+      The test policy rejects the first early edge. Each cell is one tested start age, ordered
+      left to right. Counts show missed pulses. These synthetic inputs test digital sampling.</p>
+    <p><b class="hw">Teal means detected.</b> <b class="sw">Orange means missed.</b></p>
+    <div id="grids"></div>
+    <label for="phase">Pulse start &nbsp; <output id="phaseValue" for="phase"></output></label>
+    <input id="phase" type="range" min="0" step="1" value="0">
+    <p id="pulseResult" aria-live="polite"></p>
+    <small>Widths are in 25 ns clocks. The test does not establish analog glitch filtering,
+      I²C compliance or physical board behavior.</small>
+  </section>
+  <section id="area" hidden>
+    <h2>Matched synthesis</h2>
+    <p id="delta"></p>
+    <table>
+      <thead><tr><th>Variant</th><th>Cell area (µm²)</th><th>ABC delay (ps)</th><th>Gate cases</th></tr></thead>
+      <tbody id="variants"></tbody>
+    </table>
+    <small>Yosys and ABC estimates use the same typical IHP library and 25 ns constraint.
+      They exclude routing and clock distribution. The two functional gate tests use zero delay.
+      Both programs use trace data for measurement, so the trace-disabled design is for area comparison only.</small>
+  </section>
+</main>
+<script>
+const {summary:s,samples} = __DATA__;
+const el = id => document.getElementById(id);
+const modes = ["checker","polling"];
+const names = {checker:"Checker",polling:"Polling"};
+const number = n => n.toLocaleString("en-US");
+const row = values => "<tr>" + values.map(v => "<td>" + v + "</td>").join("") + "</tr>";
+el("run").textContent = [s.source === "rtl" ? "RTL pins verified against the instruction model" :
+    "Instruction model only", s.quick ? "Selected boundaries" : "Full sweep",
+    number(s.trials)+" trials"].join("  /  ");
+const metrics = [
+  ["Correct decisions", m => number(m.correct)+" / "+number(m.normal_cases)],
+  ["First and last ACK ages", m => m.first_ack+" – "+m.last_ack],
+  ["Exact timestamps", m => number(m.error_cycles.histogram[0] || 0)+" / "+number(m.error_cycles.count)],
+  ["Maximum timestamp error", m => m.error_cycles.maximum*25+" ns"],
+  ["Median ACK delay", m => m.ack_delay_cycles.median/40+" µs"],
+  ["P2 marker (clocks)", m => m.marker_widths.join(", ")],
+  ["Program size", m => m.words+" words"],
+  ["Median instructions during marker", m => m.marker_issues_model.median],
+  ["Successful recovery probes", m => m.recoveries+" / "+m.recovery_trials]
+];
+el("metrics").innerHTML = metrics.map(([label,fmt]) => row([label,...modes.map(k=>fmt(s.methods[k]))])).join("");
+const slider = el("age");
+slider.max = samples.checker.length-1;
+function inspect() {
+  const t = samples.checker[slider.value].age;
+  el("time").textContent = t+" clocks ("+t/40+" µs)";
+  el("detail").innerHTML = modes.map(k=>{
+    const r = samples[k][slider.value];
+    const obs = r.observed === null ? "expired" : "observed at "+r.observed;
+    return "<b>"+names[k]+"</b> &nbsp; "+obs+" · "+r.result+" · "+(r.ack?"ACK":"NACK")+
+           " · "+r.issues+" instructions during the marker";
+  }).join("<br>");
+}
+slider.oninput = inspect;
+for (const t of [199,200,237,800,801,1200,1201]) {
+  const i = samples.checker.findIndex(r=>r.age===t);
+  if (i<0) continue;
+  const b = document.createElement("button");
+  b.textContent = t;
+  b.onclick = () => { slider.value=i; inspect(); };
+  el("jumps").append(b);
+  if (t===200) slider.value = i;
+}
+inspect();
+const phases = s.pulse_phases;
+const phase = el("phase");
+phase.max = phases.length-1;
+const missed = (m,w,t) => m.blind_phase_ranges[w].some(([a,b])=>a<=t && t<=b);
+const widths = Object.keys(s.methods.checker.blind_phase_ranges);
+function inspectPhase() {
+  const t = phases[phase.value];
+  el("phaseValue").textContent = "age "+t+" ("+t/40+" µs)";
+  el("pulseResult").textContent = modes.map(k=>{
+    const gaps = widths.filter(w=>missed(s.methods[k],w,t));
+    return names[k]+(gaps.length ? " missed widths of "+gaps.map(w=>w*25+" ns").join(", ") :
+                     " detected all tested widths")+".";
+  }).join(" ");
+}
+phase.oninput = inspectPhase;
+for (const k of modes) {
+  const m = s.methods[k];
+  const h = document.createElement("h3");
+  h.textContent = names[k]+" missed "+m.missed_pulses+" of "+m.pulses+" pulses and acknowledged "+
+                  m.false_acks+" later retries.";
+  const grid = document.createElement("div");
+  grid.className = "map";
+  for (const w of widths) {
+    const strip = document.createElement("div");
+    strip.className = "strip";
+    strip.style.gridTemplateColumns = "repeat("+phases.length+",1fr)";
+    phases.forEach((t,i)=>{
+      const cell = document.createElement("i");
+      const miss = missed(m,w,t);
+      cell.className = miss ? "miss" : "";
+      cell.title = "Age "+t+", "+w+" clocks, "+(miss?"missed":"detected");
+      cell.onclick = () => { phase.value=i; inspectPhase(); };
+      strip.append(cell);
+    });
+    const label = document.createElement("span"), count = document.createElement("span");
+    label.textContent = w+" clk";
+    count.textContent = m.pulse_misses_by_width[w]+"/"+phases.length;
+    grid.append(label,strip,count);
+  }
+  el("grids").append(h,grid);
+}
+inspectPhase();
+if (s.mapping) {
+  el("area").hidden = false;
+  el("delta").textContent = "Removing the checker reduced mapped cell area by "+
+    number(s.mapping.checker_delta_um2)+" µm² ("+s.mapping.checker_pct_of_full.toFixed(2)+"% of the full design).";
+  el("variants").innerHTML = Object.entries(s.mapping.variants).map(([k,v])=>
+    row([k.replaceAll("_"," "),number(v.area_um2),v.abc_delay_ps ?? "N/A",v.matched_gate_trials ?? "N/A"])).join("");
+}
+</script>
+</html>

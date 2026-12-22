@@ -517,16 +517,20 @@ endmodule
             subprocess.run(["vvp", "peer.vvp"], cwd=tmp, check=True, timeout=30)
 
 
-def address_probe(events, start, address):
+def address_probe(events, start, address, data_offset=0):
     # Inputs at the synchronized-sample boundary. Both wires idle high.
     events[start] = 2
     fall = start + 200
     for i in range(8):
         data = bit(address, 7-i)
-        events[fall] = data
+        if data_offset:
+            events[fall] = events[fall-200] & 1
+        events[fall+data_offset] = data
         events[fall+200] = data | 2
         fall += 400
-    events[fall] = 1                  # release SDA for ACK
+    if data_offset:
+        events[fall] = address & 1
+    events[fall+data_offset] = 1      # release SDA for ACK
     events[fall+200] = 3
     events[fall+400] = 1
     events[fall+450] = 0

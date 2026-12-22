@@ -4,8 +4,12 @@ import argparse
 import random
 import subprocess
 import re
-from check_isa import PROGRAMS, DECODE, assemble, run
-from synth import ROOT, sources
+if __package__:
+    from .check_isa import PROGRAMS, DECODE, assemble, run
+    from .synth import ROOT, sources
+else:
+    from check_isa import PROGRAMS, DECODE, assemble, run
+    from synth import ROOT, sources
 
 
 def spi_source(mode, lsb):
@@ -108,6 +112,19 @@ def functional_cells(work):
     return str(dest)
 
 
+def build_pin_tb(work, mhz=40, netlist=None):
+    """Compile the pin-level testbench for either verification or measurement."""
+    work.mkdir(exist_ok=True, parents=True)
+    flags = ["iverilog", "-g2012", "-Wall", "-Itest", "-s", "pf_pin_tb",
+             f"-Ppf_pin_tb.MHZ={mhz}", "-o", str(work / "pins.vvp")]
+    if netlist:
+        flags += ["-DMAPPED", "-DFUNCTIONAL", "build/sg13cmos5l_udp.v",
+                  functional_cells(work), str(netlist.resolve(strict=True))]
+    else:
+        flags += sources()
+    subprocess.run(flags + ["test/adxl345_i2c_model.sv", "test/pf_pin_tb.sv"], cwd=ROOT, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--netlist", type=Path, help="use a mapped netlist and the two IHP cell models in build")
@@ -126,14 +143,7 @@ def main():
     vectors(work, mhz)
     window_vectors(work, args.seed)
     print(f"Response-window seed {args.seed}, {mhz} MHz", flush=True)
-    flags = ["iverilog", "-g2012", "-Wall", "-Itest", "-s", "pf_pin_tb",
-             f"-Ppf_pin_tb.MHZ={mhz}", "-o", str(work / "pins.vvp")]
-    if args.netlist:
-        flags += ["-DMAPPED", "-DFUNCTIONAL", "build/sg13cmos5l_udp.v",
-                  functional_cells(work), str(args.netlist.resolve(strict=True))]
-    else:
-        flags += sources()
-    subprocess.run(flags + ["test/adxl345_i2c_model.sv", "test/pf_pin_tb.sv"], cwd=ROOT, check=True)
+    build_pin_tb(work, mhz, args.netlist)
     switches = (["+sweep"] if args.sweep else []) + (["+waves"] if args.waves else [])
     subprocess.run(["vvp", "pins.vvp", *switches], cwd=work, check=True)
 

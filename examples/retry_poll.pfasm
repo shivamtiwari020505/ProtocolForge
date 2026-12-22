@@ -1,0 +1,83 @@
+# Firmware-only comparison for retry.pfasm at MIN=200, MAX=800, END=1200.
+# Same first NACK, address check, ACK and P2 marker. No ARM or WATCH.
+# CAP records diagnostic timestamps. Firmware never reads the trace.
+DIR 0x04,1
+start: WAIT 0,FALL
+JMP LO1,start
+CALL byte
+CMP I,0xA6
+JMP NE,bad
+PUSH
+CAP 0x11
+WAIT 1,RISE
+WAIT 1,FALL
+WAIT 0,LOW
+WAIT 1,HIGH
+LDI X,66
+LDI Y,187
+WAIT 0,RISE
+CAP 0x20               # age 0, same clock as ARM in retry.pfasm
+SET 0x04,1             # age 1
+DELAY 2
+
+# Each poll reads SDA, checks SCL on the next clock if SDA was low,
+# then decrements the counter. The observation tag follows SDA by 2 clocks.
+early: JMP LO0,early_low       # ages 4,7,...,199
+DELAY 1
+early_next: LOOP X,early
+LDI X,12
+active: JMP LO0,active_low     # ages 203,206,...,236
+DELAY 1
+active_next: LOOP X,active
+DELAY 2
+SET 0x04,0                     # age 241
+window: JMP LO0,window_low     # ages 242,245,...,800
+DELAY 1
+window_next: LOOP Y,window
+LDI X,133
+late: JMP LO0,late_low         # ages 804,807,...,1200
+DELAY 1
+late_next: LOOP X,late
+CAP 0x35                       # expiry
+JMP AL,bad
+
+# Consume the remaining iterations after a hit to preserve marker width.
+early_low: JMP LO1,early_next
+CAP 0x32
+JMP AL,early_count
+early_pad: DELAY 2
+early_count: LOOP X,early_pad
+DELAY 37
+SET 0x04,0
+JMP AL,bad
+active_low: JMP LO1,active_next
+CAP 0x33
+JMP AL,active_count
+active_pad: DELAY 2
+active_count: LOOP X,active_pad
+SET 0x04,0
+JMP AL,retry
+late_low: JMP LO1,late_next
+CAP 0x34
+JMP AL,bad
+window_low: JMP LO1,window_next
+CAP 0x33
+retry: CALL byte
+CMP I,0xA6
+JMP NE,bad
+PUSH
+DIR 0x01,1
+WAIT 1,RISE
+WAIT 1,FALL
+DIR 0x01,0
+CAP 0x13
+HALT
+bad: CAP 0xE2
+IRQ
+HALT
+byte: LDI X,8
+bit: WAIT 1,RISE
+IN 0,MSB
+WAIT 1,FALL
+LOOP X,bit
+RET

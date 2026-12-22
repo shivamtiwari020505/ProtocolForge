@@ -357,7 +357,7 @@ module pf_pin_tb #(parameter integer MHZ = 40);
     end
     // Generate a controller address probe on the physical inputs. SDA only
     // changes while SCL is low except for START and STOP. Sample the ACK wire.
-    task automatic probe(input [7:0] data, input bit expect_ack);
+    task automatic sample_probe(input [7:0] data, output reg ack);
         integer k;
         begin
             peer[0]=0; ticks(200);
@@ -367,10 +367,17 @@ module pf_pin_tb #(parameter integer MHZ = 40);
             end
             peer[1]=0; ticks(50); peer[0]=1; ticks(150);
             peer[1]=1; ticks(100);
-            if(pins[0] !== !expect_ack || oe[0] !== expect_ack)
-                $fatal(1,"address=%h expected ACK=%b pins=%h oe=%h",data,expect_ack,pins,oe);
+            if (pins[0] !== !oe[0] || ^oe === 1'bx) $fatal(1,"invalid ACK drive");
+            ack=oe[0];
             ticks(100); peer[1]=0; ticks(50); peer[0]=0; ticks(150);
             peer[1]=1; ticks(200); peer[0]=1;
+        end
+    endtask
+    task automatic probe(input [7:0] data, input bit expect_ack);
+        reg ack;
+        begin
+            sample_probe(data,ack);
+            if (ack !== expect_ack) $fatal(1,"address=%h expected ACK=%b",data,expect_ack);
         end
     endtask
     task automatic retry_case(input integer age, input [7:0] data, input bit glitch);
@@ -422,6 +429,7 @@ module pf_pin_tb #(parameter integer MHZ = 40);
     endtask
 
     `include "protocol_checks.svh"
+    `include "response_checks.svh"
 
 `ifndef MAPPED
     reg [15:0] probe_word;
@@ -444,6 +452,10 @@ module pf_pin_tb #(parameter integer MHZ = 40);
             $dumpvars(1,pf_pin_tb);
         end
         reset_chip();
+        if ($test$plusargs("measure")) begin
+            measure_responses();
+            $finish;
+        end
         host_checks();
         serial_checks();
         sensor_checks();

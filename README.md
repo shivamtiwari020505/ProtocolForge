@@ -121,6 +121,25 @@ The [76-byte program](examples/retry.pfasm) withholds the first ACK for address 
 
 The configured window includes ages 200 through 800. The checker times out at 1,200 clocks. Run `python tools/run_rtl.py --sweep` to exercise all 1,201 retry ages. Open `build/rtl_pins/pins.vcd` to inspect the directed run.
 
+### Characterize response timing and compare polling
+
+Run `python tools/characterize.py` for a matched 40 MHz simulation. Open `build/characterization/report.html` for the retry inspector and pulse heatmaps. The same directory contains `trials.csv` with every observation and `summary.json` with distributions, blind intervals and firmware hashes. Use `--quick` for selected boundaries, `--model-only` for a Python-only run or `--jobs 2` to limit Icarus workers. Quick and model-only runs use separate output directories.
+
+The independent controller sends identical probes to the [checker](examples/retry.pfasm) and [polling](examples/retry_poll.pfasm) programs. Neither needs host transfers during execution. Polling tests SDA about every three clocks, including during the 240-clock marker, then checks SCL. Its fixed loops are tuned for the 200–800 window and 1,200-clock expiry. A trace tag two clocks after each hit lets the test reconstruct the SDA sample time. The checker measures the edge directly. Each run compares the observed pins and register results with the instruction model.
+
+| Full digital sweep | Checker | Polling |
+|---|---:|---:|
+| Firmware size | 38 words | 75 words |
+| Correct decisions across retry ages 1–1,201 | 1,201 | 1,201 |
+| Exact timestamps before expiry | 1,200 / 1,200 | 398 / 1,200 |
+| Maximum timestamp error | 0 clocks | 5 clocks (125 ns) |
+| START to ACK drive on accepted retries | 3,409 clocks | 3,409 clocks |
+| Missed early pulses in the separate stress test | 0 / 995 | 201 / 995 |
+
+The stress test injects SDA lows of 1, 2, 3, 4 and 8 clocks at each age from 1 to 199 with SCL high. A complete retry follows at age 400. Under the first-edge policy, missing the pulse allows the later retry through. These synthetic pulses characterize digital sampling only. Five additional probes per image check a missing retry, a wrong address, recovery after each and rejection of SDA activity while SCL is low.
+
+For an optional area comparison, install Yosys with ABC, run `python tools/prepare_cells.py` and add `--area` to the characterization command. This maps the complete, checker-disabled and trace-disabled variants under the same constraints. It repeats 11 directed cases on the complete gate netlist and 11 with the checker removed. The trace-disabled build supplies an area estimate only. The report separates pre-layout estimates and zero-delay gate checks from physical timing.
+
 ## Programming model
 
 The host loads up to 128 words through the dedicated input and output pins. The [engine](src/pf_engine.v) has four byte registers, separate eight-byte TX and RX queues and a single return address. Ordinary instructions and taken branches cost one clock. `WAIT` and `DELAY` hold the program counter while the [response checker and trace recorder](src/pf_observer.v) keep sampling.
