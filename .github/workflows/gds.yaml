@@ -19,6 +19,23 @@ jobs:
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
 
+      - name: Check final fanout and antenna violations
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import csv
+
+          with open("runs/wokwi/final/metrics.csv", newline="") as report:
+              metrics = {row["Metric"]: row["Value"] for row in csv.DictReader(report)}
+          for name in ("design__max_fanout_violation__count", "route__antenna_violation__count"):
+              if name not in metrics:
+                  raise SystemExit(f"Missing final metric {name}")
+              count = int(metrics[name])
+              print(f"{name} = {count}")
+              if count != 0:
+                  raise SystemExit(f"Routed design failed {name} with {count} violations")
+          PY
+
   precheck:
     needs: gds
     runs-on: ubuntu-26.04

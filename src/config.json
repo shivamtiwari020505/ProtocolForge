@@ -14,9 +14,9 @@
   "//": "Spread the program memory and leave routing space for its read muxes.",
   "PL_TARGET_DENSITY_PCT": 36,
 
-  "//": "Rebuild synthesis buffer trees after placement and split long nets at 350 um.",
+  "//": "Rebuild buffer trees after placement. Split long wires earlier to reduce antenna loading.",
   "DESIGN_REPAIR_REMOVE_BUFFERS": true,
-  "DESIGN_REPAIR_MAX_WIRE_LENGTH": 350,
+  "DESIGN_REPAIR_MAX_WIRE_LENGTH": 250,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
