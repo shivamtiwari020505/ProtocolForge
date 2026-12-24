@@ -18,6 +18,9 @@
   "DESIGN_REPAIR_REMOVE_BUFFERS": true,
   "DESIGN_REPAIR_MAX_WIRE_LENGTH": 250,
 
+  "//": "Allow one more diode insertion and reroute after detailed routing.",
+  "DRT_ANTENNA_REPAIR_ITERS": 4,
+
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "CLOCK_PERIOD": 25,
