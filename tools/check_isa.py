@@ -336,6 +336,19 @@ def profile_words(config):
 
 
 def check_profiles():
+    for invalid in (0, 9, -1, True, 2.5, "2", None):
+        try:
+            profile("UART", direction="rx", rx_count=invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted UART rx_count={invalid!r}")
+    try:
+        profile("UART", direction="tx", rx_count=2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted rx_count on UART TX")
     for mhz in (40, 60):
         clock = mhz * 1_000_000
         for name, example in (("JTAG", "jtag_idcode"), ("PS/2", "ps2_rx"),
@@ -354,6 +367,17 @@ def check_profiles():
 
         e = run(profile_words(config), peer, max_clocks=idle+10*period)
         assert e.stop == "HALT" and e.rx == [0x96] and not e.user
+        # At minimum bit time the loop must re-arm before a consecutive start.
+        for count in range(1, 9):
+            payload = bytes([0x00, 0xff, 0xaa, 0x55, 0x80, 0x01, 0xf0, 0x69])[:count]
+            config = profile("UART", clock_mhz=mhz, baudrate=clock//16,
+                             direction="rx", pins=(7,), rx_count=count)
+            bits = [1] * 3
+            for value in payload:
+                bits.extend([0] + [bit(value, i) for i in range(8)] + [1])
+            e = run(profile_words(config), lambda e: bits[e.t//16] << 7,
+                    max_clocks=len(bits)*16)
+            assert e.stop == "HALT" and bytes(e.rx) == payload and not e.user
         for half in (10, mhz//2):
             for mode in range(4):
                 for lsb in (False, True):
@@ -606,7 +630,7 @@ def main():
     check_spi()
     print("PASS: UART TX/RX, framing errors, SPI modes 0-3 in both bit orders")
     check_profiles()
-    print("PASS: runtime profiles at 40/60 MHz, 9600 baud RX and 256 SPI timing cases")
+    print("PASS: profiles at 40/60 MHz, 9600 baud RX, 1-8 UART frames and 256 SPI timing cases")
     normal, stretched = check_read(), check_read(stretch=720)
     assert stretched - normal == 720
     check_read(nack=True)

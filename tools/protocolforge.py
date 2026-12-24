@@ -154,6 +154,9 @@ class ProtocolForge:
         rx = await self._run_profile(data, polls)
         if self.selected == "SPI" and len(rx) != len(data):
             raise OSError("short SPI exchange")
+        if self.selected == "UART" and not self._profile["accepts_tx"]:
+            if len(rx) != self._profile["settings"]["rx_count"]:
+                raise OSError("unexpected UART byte count, inspect last_report")
         return rx
 
     async def i2c_read_register(self, address, register, *, polls=40000):

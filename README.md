@@ -74,13 +74,22 @@ Only one profile runs at a time. `select()` checks the options and pin assignmen
 
 | Profile | Host operation |
 |---|---|
-| `UART` | Send 1–8 bytes with `exchange(data)` or select `direction="rx"` and receive one byte with `exchange()`. Both use 8N1. |
+| `UART` | Send 1–8 bytes with `exchange(data)`. For 8N1 reception, select `direction="rx"` and set `rx_count` to 1–8 bytes (default 1), then call `exchange()`. |
 | `SPI` | `exchange(data)` returns 1–8 bytes with CS held low throughout. Modes 0–3 support both bit orders. Set `lsb_first=True` for LSB first. The maximum clock is 2 MHz at 40 MHz. |
 | `I2C` | `i2c_read_register(address, register)` takes a 7-bit address and an 8-bit register index. Choose 100,000 or 400,000 Hz nominal. Synchronization, instruction timing and clock stretching can lower the bus rate. |
 | `I2C_TARGET` | Select an address and register, then call `arm_i2c_target(value)` before the controller starts. Read the outcome with `wait()`. |
 | `JTAG`, `PS/2`, `1-Wire`, `RETRY`, `PULSE` | Call `exchange()` to run the corresponding example once with its drive masks and timing window. |
 
 Each high-level exchange clears the queues and trace before starting. Inspect `chip.last_report` after a completed run, including an I²C NACK or UART framing error that raises `OSError`. Read any trace records before starting another exchange.
+
+To receive four UART bytes on P2 in one run, arm the receiver before the sender starts.
+
+```python
+await chip.select("UART", direction="rx", pins=(2,), baudrate=115200, rx_count=4)
+packet = await chip.exchange()
+```
+
+The receiver accepts consecutive frames or idle gaps and stops after the requested count. A bad start or stop bit ends the run with trace tag `0xE1`. Earlier valid bytes remain available in `chip.last_report["rx"]`. If the sender stops early and the host poll limit expires, the receiver keeps waiting for the remaining bytes.
 
 UART RX and PS/2 can listen indefinitely before a frame. Each needs to sample its input high before the first falling edge counts. For UART this is RX, and for PS/2 it is the clock. Arm before the sender starts. If `exchange()` reaches its host poll limit, use `await chip.wait()` to continue waiting for the same frame. To cancel, check that `await chip.read(2) & 0x10` is set, then issue `await chip.write(1, 3)`. A stopped PS/2 receiver with cause 5 timed out waiting for a clock **within** a frame.
 
