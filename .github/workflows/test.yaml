@@ -52,6 +52,7 @@ jobs:
       - name: Run reference and pin regressions
         run: |
           python tools/check_isa.py
+          python test/test_can.py
           python test/test_parallel.py
           python test/test_programs.py
           python tools/check_programs.py

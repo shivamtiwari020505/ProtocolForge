@@ -17,6 +17,7 @@ Each example uses the same silicon. Load one image at a time. The masks below ar
 |---|---|---|---|
 | [UART TX](examples/uart_tx.pfasm) / [RX](examples/uart_rx.pfasm) | P0 TX or P1 RX | 01 / 00 or 00 / FF | One byte, 115200 baud, 8N1 |
 | [SPI mode 0](examples/spi0.pfasm) / [mode 1](examples/spi1.pfasm) | P0 SCK, P1 MOSI, P2 CS, P3 MISO | 07 / 00 | Exchange one byte at 1 MHz. The regression also generates modes 2 and 3 and both bit orders. |
+| [Classical CAN TX](#send-a-classical-can-test-frame) | P0 TXD, P1 RXD | 01 / 00 | Send one standard data frame at 500 kbit/s on an isolated digital test link. |
 | [I²C controller](examples/i2c_controller.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Write 1–6 bytes or read 1–8 bytes from a register. The [standalone ID demo](examples/i2c_read.pfasm) reads ADXL345 register 0. |
 | [I²C register target](examples/i2c_target.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Emulate one register, inject a NACK, hold SCL low, alter the reply or time a retry |
 | [I²C retry probe](examples/retry.pfasm) | P0 SDA, P1 SCL, P2 marker | 05 / 03 | Reject the first probe and time the retry while driving a marker |
@@ -76,6 +77,7 @@ Only one profile runs at a time. `select()` checks the options and pin assignmen
 |---|---|
 | `UART` | Send 1–8 bytes with `exchange(data)`. For 8N1 reception, select `direction="rx"` and set `rx_count` to 1–8 bytes (default 1), then call `exchange()`. |
 | `SPI` | `exchange(data)` returns 1–8 bytes with CS held low throughout. Modes 0–3 support both bit orders. Set `lsb_first=True` for LSB first. The maximum clock is 2 MHz at 40 MHz. |
+| `CAN` | Select an 11-bit `identifier` and 0–8 `data` bytes. Call `exchange()` to send the selected frame once. |
 | `I2C` | Use a non-reserved 7-bit address and an 8-bit register index. Choose 100,000 or 400,000 Hz nominal. Synchronization, instruction timing and clock stretching can lower the bus rate. |
 | `I2C_TARGET` | Select an address and register, then call `arm_i2c_target(value)` before the controller starts. Read the outcome with `wait()`. |
 | `JTAG`, `PS/2`, `1-Wire`, `RETRY`, `PULSE` | Call `exchange()` to run the corresponding example once with its drive masks and timing window. |
@@ -94,6 +96,32 @@ The receiver accepts consecutive frames or idle gaps and stops after the request
 UART RX and PS/2 can listen indefinitely before a frame. Each needs to sample its input high before the first falling edge counts. For UART this is RX, and for PS/2 it is the clock. Arm before the sender starts. If `exchange()` reaches its host poll limit, use `await chip.wait()` to continue waiting for the same frame. To cancel, check that `await chip.read(2) & 0x10` is set, then issue `await chip.write(1, 3)`. A stopped PS/2 receiver with cause 5 timed out waiting for a clock **within** a frame.
 
 The SPI test uses a simulated [TCAN4550-Q1](https://www.ti.com/lit/ds/symlink/tcan4550-q1.pdf) that responds to a mode 0, MSB-first register read. The eight-byte transaction reads `DEVICE_ID1` at address zero. CAN and CAN FD communication require additional controller setup and are outside this test.
+
+### Send a Classical CAN test frame
+
+Use an isolated digital peer that returns the bus level on RXD and drives a dominant ACK after a valid frame. TXD is a push-pull logic output. Keep TXD pulled high while the pins are released. Never connect GPIO directly to CANH or CANL. A physical bench setup requires a compatible CAN transceiver and a separate acknowledging node.
+
+```python
+info = await chip.select("CAN", identifier=0x123, data=b"\xa5\x5a", pins=(0, 1))
+await chip.exchange()
+```
+
+The [profile compiler](tools/pf_profiles.py) computes CRC-15 and inserts stuff bits through the end of the CRC sequence. It packs the result into the program as immediate values. Select again to change the frame. Repeated calls to `exchange()` reuse the image and return empty bytes on success. The returned settings include `words` and `frame_bits` (SOF through the three intermission bits).
+
+An eight-byte frame has 98 bits from SOF through the CRC before stuffing. At most 24 stuff bits bring this to 122 bits. Sixteen groups of up to eight bits need five instructions each. With 40 fixed instructions the upper bound is 120 of the 128 available 16-bit words. No TX FIFO refill is needed.
+
+At 40 MHz each bit lasts 80 clocks. The engine checks for 11 recessive bit times before starting, samples synchronized RXD at 80% of each bit and compares the echo in groups of up to eight bits. It releases TXD on exit. On `OSError`, check `chip.last_report` and call `await chip.read_trace()` before retrying.
+
+| Trace tag | Meaning |
+|---|---|
+| `0xE7` | RXD was dominant during the idle check |
+| `0xE8` | Sampled RXD differed from the transmitted bits |
+| `0xE9` | Dominant bit during a delimiter, end of frame or intermission |
+| `0xEA` | No dominant ACK |
+
+This experimental transmitter is for single-sender tests. It has no frame reception, arbitration, resynchronization, error frames, automatic retry or error confinement. Keep it off shared networks. CAN FD and extended identifiers are unsupported.
+
+Run `python test/test_can.py` for the 40 and 60 MHz instruction simulations. The [independent receiver](test/can_peer.py) decodes the actual TXD waveform, checks stuffing and the CRC remainder, and supplies ACK. The cocotb regression repeats the pin checks against the RTL at 40 MHz.
 
 ### Read and write I²C registers
 

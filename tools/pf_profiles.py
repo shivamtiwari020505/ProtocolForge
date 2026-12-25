@@ -131,6 +131,108 @@ HALT"""
     return code, clock//period, direction
 
 
+def _can_bits(identifier, data):
+    """Classical base data frame, SOF through the last CRC stuff bit."""
+    if type(identifier) is not int or not 0 <= identifier <= 0x7ff:
+        raise ValueError("CAN needs an 11-bit identifier")
+    if not isinstance(data, (bytes, bytearray)) or len(data) > 8:
+        raise ValueError("CAN needs 0..8 data bytes")
+
+    def bits(value, width):
+        return [(value >> i) & 1 for i in range(width-1, -1, -1)]
+
+    # SOF, identifier, RTR, IDE, r0, DLC and payload. CRC precedes stuffing.
+    raw = [0] + bits(identifier, 11) + [0, 0, 0] + bits(len(data), 4)
+    for byte in data:
+        raw.extend(bits(byte, 8))
+    crc = 0
+    for value in raw:
+        feedback = (crc >> 14) ^ value
+        crc = (crc << 1) & 0x7fff
+        if feedback:
+            crc ^= 0x4599
+    raw.extend(bits(crc, 15))
+    wire = []
+    run = 0
+    for value in raw:
+        run = run + 1 if wire and wire[-1] == value else 1
+        wire.append(value)
+        if run == 5:
+            wire.append(1 - value)
+            run = 1
+    return wire
+
+
+def _can(clock, identifier=None, data=b"", bitrate=500_000):
+    """Compile one fixed frame for an isolated TXD/RXD test link."""
+    if type(bitrate) is not int or bitrate != 500_000:
+        raise ValueError("CAN supports 500000 bit/s")
+    wire = _can_bits(identifier, data)
+    period = clock // bitrate
+    sample = period * 4 // 5
+    # Poll for eleven recessive bit periods before SOF. TXD idles high.
+    code = [f"""SET 1,1
+DIR 1,1
+LDI Y,11
+idle: LDI X,{period//2-1}
+poll: JMP LO1,busy
+LOOP X,poll
+LOOP Y,idle"""]
+    # Put the short group first, while I is zero. Each subsequent group
+    # shifts out all previous samples. Embedded literals avoid FIFO refills.
+    pos = 0
+    while pos < len(wire):
+        width = (len(wire)-pos) % 8 or 8
+        value = 0
+        for b in wire[pos:pos+width]:
+            value = (value << 1) | b
+        code.extend((f"LDI O,{value << (8-width)}", f"LDI X,{width}",
+                     "CALL emit", f"CMP I,{value}", "JMP NE,echo"))
+        pos += width
+
+    # Match the three setup clocks of another group, then stay recessive.
+    # Sample the CRC delimiter, ACK slot, ACK delimiter, EOF and intermission.
+    code.append(f"""LDI I,0
+DELAY 2
+SET 1,1
+DELAY {sample-1}
+JMP LO1,form
+DELAY {period-1}
+IN 1,MSB
+LDI X,11
+tail: DELAY {period-2}
+JMP LO1,form
+LOOP X,tail
+DELAY {period-sample-4}
+CMP I,1
+JMP EQ,noack
+HALT
+
+# After LOOP, RET + CMP + JMP + LDI + LDI + CALL costs six clocks.
+# The branch within a group consumes the same time.
+emit: OUT 0,MSB
+DELAY {sample-1}
+IN 1,MSB
+DELAY {period-sample-8}
+LOOP X,more
+RET
+more: DELAY 5
+JMP AL,emit
+
+busy: CAP 0xE7
+JMP AL,fault
+echo: CAP 0xE8
+JMP AL,fault
+form: CAP 0xE9
+JMP AL,fault
+noack: DIR 1,0
+CAP 0xEA
+fault: IRQ
+HALT""")
+    return "\n".join(code), {"identifier": identifier, "data": bytes(data), "bitrate": bitrate,
+                              "frame_bits": len(wire)+13}
+
+
 def _i2c(frequency=100_000, *, register_io=False):
     if type(frequency) is not int or frequency not in (100_000, 400_000):
         raise ValueError("I2C supports 100000 or 400000 Hz nominal")
@@ -208,6 +310,9 @@ def profile(protocol, *, pins=None, clock_mhz=40, **options):
         settings = {"baudrate": rate, "direction": direction}
         if direction == "rx":
             settings["rx_count"] = options.get("rx_count", 1)
+    elif name == "CAN":
+        code, settings = _can(clock, **options)
+        logical, allow, od = (0, 1), 1, 0
     elif name == "I2C":
         code = _i2c(**options)
         logical, allow, od = (0, 1), 3, 3

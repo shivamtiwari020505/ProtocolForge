@@ -139,7 +139,7 @@ class ProtocolForge:
         return report["rx"]
 
     async def exchange(self, data=b"", *, polls=300000):
-        """Run once. SPI and UART TX take 1..8 bytes. Input profiles take no payload."""
+        """Run once. SPI and UART TX take 1..8 bytes. CAN replays the selected frame."""
         if not self.selected:
             raise RuntimeError("select a profile first")
         if self.selected == "I2C":
@@ -148,6 +148,8 @@ class ProtocolForge:
             raise ValueError("use arm_i2c_target(value) followed by wait()")
         if not isinstance(data, (bytes, bytearray)):
             raise ValueError("expected bytes or bytearray")
+        if self.selected == "CAN" and data:
+            raise ValueError("set CAN identifier and data at select time")
         if self._profile["accepts_tx"]:
             if not 1 <= len(data) <= 8:
                 raise ValueError("expected 1..8 bytes per exchange")

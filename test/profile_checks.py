@@ -2,6 +2,56 @@
 import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge
 from check_isa import RegisterPeer
+from can_peer import CanPeer
+
+
+async def can_peer(dut, pins, peer):
+    txd, rxd = pins
+    enabled = False
+    for _ in range(15000):
+        await FallingEdge(dut.clk)
+        oe = int(dut.uio_oe.value)
+        if not oe:
+            if enabled:
+                dut.uio_in.value = 255
+                return
+            continue
+        enabled = True
+        assert oe == 1 << txd
+        rx = peer.step((int(dut.uio_out.value) >> txd) & 1)
+        dut.uio_in.value = 255 if rx else 255 ^ (1 << rxd)
+    raise AssertionError("CAN did not release TXD")
+
+
+async def check_can(dut, chip):
+    pins = (6, 3)
+    dut.uio_in.value = 255
+    for identifier, data in ((0, bytes(8)), (9, b""), (0x123, b"\xa5\x5a")):
+        info = await chip.select("CAN", pins=pins, identifier=identifier, data=data)
+        assert info["words"] <= 128 and info["bitrate"] == 500_000
+        assert await chip.read(9) == 1 << pins[0] and await chip.read(10) == 0
+        # Replay the same full-length image after each error, without a reset.
+        cases = [({}, None)]
+        if identifier == 0:
+            cases = [({"fault": "busy"}, 0xe7), ({"fault": "echo"}, 0xe8),
+                     ({"fault": "form"}, 0xe9), ({"ack": False}, 0xea)] + cases
+        for options, tag in cases:
+            peer = CanPeer(80, **options)
+            task = cocotb.start_soon(can_peer(dut, pins, peer))
+            try:
+                result = await chip.exchange(polls=1000)
+            except OSError:
+                assert tag and chip.last_report["status"] & 8
+                assert [r["tag"] for r in await chip.read_trace()] == [tag]
+            else:
+                assert tag is None and result == b""
+                assert not await chip.read_trace()
+            await task
+            assert int(dut.uio_oe.value) == 0
+            if tag in (None, 0xea):
+                peer.check(identifier, data)
+                assert info["frame_bits"] == len(peer.wire)
+    dut._log.info("PASS Classical CAN TXD/RXD, stuffing, CRC, timing, ACK and fault recovery")
 
 
 async def spi_peer(dut, pins, mode, lsb, half, expected, reply):
@@ -200,6 +250,7 @@ async def check_profiles(dut, chip):
     assert await chip.exchange(b"\x19") == b"\xc2"
     await peer
 
+    await check_can(dut, chip)
     await check_i2c_controller(dut, chip)
     dut.uio_in.value = 255
     await chip.select("UART", direction="rx", pins=(2,))
