@@ -17,7 +17,7 @@ Each example uses the same silicon. Load one image at a time. The masks below ar
 |---|---|---|---|
 | [UART TX](examples/uart_tx.pfasm) / [RX](examples/uart_rx.pfasm) | P0 TX or P1 RX | 01 / 00 or 00 / FF | One byte, 115200 baud, 8N1 |
 | [SPI mode 0](examples/spi0.pfasm) / [mode 1](examples/spi1.pfasm) | P0 SCK, P1 MOSI, P2 CS, P3 MISO | 07 / 00 | Exchange one byte at 1 MHz. The regression also generates modes 2 and 3 and both bit orders. |
-| [I²C controller](examples/i2c_read.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Read ADXL345 register 0 with repeated START and clock stretching |
+| [I²C controller](examples/i2c_controller.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Write 1–6 bytes or read 1–8 bytes from a register. The [standalone ID demo](examples/i2c_read.pfasm) reads ADXL345 register 0. |
 | [I²C register target](examples/i2c_target.pfasm) | P0 SDA, P1 SCL | 03 / 03 | Emulate one register, inject a NACK, hold SCL low, alter the reply or time a retry |
 | [I²C retry probe](examples/retry.pfasm) | P0 SDA, P1 SCL, P2 marker | 05 / 03 | Reject the first probe and time the retry while driving a marker |
 | [JTAG IDCODE](examples/jtag_idcode.pfasm) | P0 TCK, P1 TMS, P2 TDI, P3 TDO | 07 / 00 | Reset one TAP that selects IDCODE by default. Return four bytes, least significant first. |
@@ -76,7 +76,7 @@ Only one profile runs at a time. `select()` checks the options and pin assignmen
 |---|---|
 | `UART` | Send 1–8 bytes with `exchange(data)`. For 8N1 reception, select `direction="rx"` and set `rx_count` to 1–8 bytes (default 1), then call `exchange()`. |
 | `SPI` | `exchange(data)` returns 1–8 bytes with CS held low throughout. Modes 0–3 support both bit orders. Set `lsb_first=True` for LSB first. The maximum clock is 2 MHz at 40 MHz. |
-| `I2C` | `i2c_read_register(address, register)` takes a 7-bit address and an 8-bit register index. Choose 100,000 or 400,000 Hz nominal. Synchronization, instruction timing and clock stretching can lower the bus rate. |
+| `I2C` | Use a non-reserved 7-bit address and an 8-bit register index. Choose 100,000 or 400,000 Hz nominal. Synchronization, instruction timing and clock stretching can lower the bus rate. |
 | `I2C_TARGET` | Select an address and register, then call `arm_i2c_target(value)` before the controller starts. Read the outcome with `wait()`. |
 | `JTAG`, `PS/2`, `1-Wire`, `RETRY`, `PULSE` | Call `exchange()` to run the corresponding example once with its drive masks and timing window. |
 
@@ -94,6 +94,21 @@ The receiver accepts consecutive frames or idle gaps and stops after the request
 UART RX and PS/2 can listen indefinitely before a frame. Each needs to sample its input high before the first falling edge counts. For UART this is RX, and for PS/2 it is the clock. Arm before the sender starts. If `exchange()` reaches its host poll limit, use `await chip.wait()` to continue waiting for the same frame. To cancel, check that `await chip.read(2) & 0x10` is set, then issue `await chip.write(1, 3)`. A stopped PS/2 receiver with cause 5 timed out waiting for a clock **within** a frame.
 
 The SPI test uses a simulated [TCAN4550-Q1](https://www.ti.com/lit/ds/symlink/tcan4550-q1.pdf) that responds to a mode 0, MSB-first register read. The eight-byte transaction reads `DEVICE_ID1` at address zero. CAN and CAN FD communication require additional controller setup and are outside this test.
+
+### Read and write I²C registers
+
+Select the controller once. The same image handles both directions. For a target at `0x29` with a writable register at `0x10` and a six-byte data block at `0x20`, use the following calls.
+
+```python
+await chip.select("I2C", frequency=400_000, pins=(4, 5))  # SDA, SCL
+await chip.i2c_write_register(0x29, 0x10, 0x01)
+value = await chip.i2c_read_register(0x29, 0x10)       # int
+block = await chip.i2c_read_registers(0x29, 0x20, 6)  # bytes
+```
+
+Writes take one integer byte or 1–6 bytes in a `bytes` or `bytearray` object. The address and register occupy the other two TX slots. Reads use a repeated START and return 1–8 bytes in wire order. The controller ACKs each intermediate byte, NACKs the last and sends STOP. The target determines whether its register index advances.
+
+A target NACK ends the transaction with STOP, records trace tag `0xE0` and raises `OSError`. Earlier write bytes may already have taken effect. Inspect `chip.last_report` and `await chip.read_trace()` before retrying. Update the board's driver, profile compiler and examples together so the TX command format matches the firmware.
 
 ### Emulate an I²C sensor register
 

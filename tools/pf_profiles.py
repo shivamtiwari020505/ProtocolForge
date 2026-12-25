@@ -131,17 +131,20 @@ HALT"""
     return code, clock//period, direction
 
 
-def _i2c(frequency=100_000):
+def _i2c(frequency=100_000, *, register_io=False):
     if type(frequency) is not int or frequency not in (100_000, 400_000):
         raise ValueError("I2C supports 100000 or 400000 Hz nominal")
-    # The standalone demo embeds the ADXL345 write address, index and
-    # read address. Fetch these three bytes from TX for each transaction.
-    lines = _example("i2c_read").split("\n")
-    loads = [i for i, line in enumerate(lines) if line.startswith("LDI O,")]
-    if len(loads) != 3:
-        raise ValueError("unexpected I2C register-read program")
-    for i in loads:
-        lines[i] = "PULL"
+    # Older drivers queue [address W, register, address R]. Never interpret
+    # that read request as a write when only the compiler has been updated.
+    if register_io:
+        lines = _example("i2c_controller").split("\n")
+    else:
+        lines = _example("i2c_read").split("\n")
+        loads = [i for i, line in enumerate(lines) if line.startswith("LDI O,")]
+        if len(loads) != 3:
+            raise ValueError("unexpected I2C register-read program")
+        for i in loads:
+            lines[i] = "PULL"
     if frequency == 400_000:
         # Leave at least 1.3 us low. The SCL synchronizer and clock
         # stretching can extend each period beyond the nominal value.

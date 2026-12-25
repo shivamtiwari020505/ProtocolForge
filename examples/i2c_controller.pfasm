@@ -1,0 +1,95 @@
+# Open-drain controller, SDA P0, SCL P1. ALLOW=OD=03.
+# TX write: address W, register, 1..6 data bytes.
+# TX read: 0, count (1..8), address W, register, address R.
+# Zero is a local command prefix. The driver excludes reserved addresses.
+PULL
+LDI Y,0
+CMP O,0
+JMP NE,start
+PULL
+MOV Y,O
+PULL
+
+start: SET 3,1
+DIR 3,1
+WAIT 1,HIGH
+WAIT 0,HIGH
+DELAY_US 5
+SET 1,0
+DELAY_US 4
+SET 2,0
+CALL send
+PULL
+CALL send
+CMP Y,0
+JMP NE,restart
+
+data: PULL
+CALL send
+JMP TXDATA,data
+JMP AL,stop
+
+# SDA is released after the register ACK. Generate repeated START.
+restart: DELAY_US 5,1
+SET 2,1
+WAIT 1,HIGH
+DELAY_US 5,1
+SET 1,0
+DELAY_US 4
+SET 2,0
+PULL
+CALL send
+
+receive: LDI X,8
+readbit: DELAY_US 5,1
+SET 2,1
+WAIT 1,HIGH
+DELAY_US 2.5,1
+IN 0,MSB
+DELAY_US 2.5,1
+SET 2,0
+LOOP X,readbit
+# ACK intermediate bytes. Leave SDA released to NACK the final byte.
+CMP Y,1
+JMP EQ,ninth
+SET 1,0
+ninth: DELAY_US 5,1
+SET 2,1
+WAIT 1,HIGH
+DELAY_US 5,1
+SET 2,0
+SET 1,1
+PUSH
+LOOP Y,receive
+
+stop: SET 1,0
+DELAY_US 5,1
+SET 2,1
+WAIT 1,HIGH
+DELAY_US 5,1
+SET 1,1
+DELAY_US 5
+HALT
+
+send: LDI X,8
+writebit: OUT 0,MSB
+DELAY_US 5,1
+SET 2,1
+WAIT 1,HIGH
+DELAY_US 5,1
+SET 2,0
+LOOP X,writebit
+SET 1,1
+DELAY_US 5,1
+SET 2,1
+WAIT 1,HIGH
+DELAY_US 2.5,1
+JMP HI0,nack
+DELAY_US 2.5,1
+SET 2,0
+RET
+nack: DELAY_US 2.5,1
+SET 2,0
+CAP 0xE0
+IRQ
+JMP AL,stop

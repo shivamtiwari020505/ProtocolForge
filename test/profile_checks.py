@@ -1,6 +1,7 @@
 """Pin-level checks for the public driver. Run without a reset between profiles."""
 import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge
+from check_isa import RegisterPeer
 
 
 async def spi_peer(dut, pins, mode, lsb, half, expected, reply):
@@ -96,40 +97,69 @@ async def check_idle_poll(chip):
     assert await chip.read(2) & 0x10 and await chip.read(3) == 0
 
 
-async def i2c_peer(dut, pins, address, register, reply, nack=False):
-    """Resolve SDA/SCL pull-ups and check the transmitted address and register."""
+async def i2c_peer(dut, pins, **transaction):
+    """Connect the independent target to remapped open-drain pads."""
     sda, scl = pins
-    target_low = 0
-    prev = 3
-    parts = []
-    for _ in range(25000):
+    model = RegisterPeer(0x29, 0x8a, **transaction)
+    mask = (1 << sda) | (1 << scl)
+    for _ in range(55000):
         await FallingEdge(dut.clk)
         oe = int(dut.uio_oe.value)
-        assert not oe & ~((1 << sda) | (1 << scl))
-        assert not oe & int(dut.uio_out.value)
-        clock = not (oe & (1 << scl))
-        if prev & 2 and not clock and parts:
-            n = len(parts[-1])
-            target_low = not nack and (n == 8 or (len(parts) == 1 and n == 17))
-            if len(parts) == 2 and 9 <= n < 17:
-                target_low = not (reply & (1 << (16-n)))
-        bus = 255 & ~(oe | (int(target_low) << sda))
-        dut.uio_in.value = bus
-        pair = (int(clock) << 1) | ((bus >> sda) & 1)
-        if (prev, pair) == (3, 2):
-            parts.append("")
-        if parts and not prev & 2 and clock:
-            parts[-1] += str(pair & 1)
-        if (prev, pair) == (2, 3):
-            if nack:
-                assert parts == [f"{address:07b}010"], parts
-            else:
-                # Include the final SCL rise for repeated START and STOP.
-                assert parts == [f"{address:07b}00{register:08b}01",
-                                 f"{address:07b}10{reply:08b}10"], parts
+        assert not oe & ~mask and not oe & int(dut.uio_out.value)
+        bus = model.sample(((oe >> sda) & 1) | (((oe >> scl) & 1) << 1))
+        dut.uio_in.value = (255 & ~mask) | ((bus & 1) << sda) | ((bus >> 1) << scl)
+        if model.done:
             return
-        prev = pair
     raise AssertionError("I2C STOP missing")
+
+
+async def check_i2c_controller(dut, chip):
+    dut.uio_in.value = 255
+    pins = (4, 6)
+    payload = bytes.fromhex("00ff8055aa01fe69")
+    for rate in (100_000, 400_000):
+        await chip.select("I2C", pins=pins, frequency=rate)
+        for count in (0, 9, True, 1.5):
+            try:
+                await chip.i2c_read_registers(0x29, 0, count)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid read count accepted")
+        for value in (b"", bytes(7), True, -1, 256, None):
+            try:
+                await chip.i2c_write_register(0x29, 0, value)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid write accepted")
+        assert await chip.read(15) == 0
+
+        # Reject the address, register, first or last data byte. Every fault
+        # must end with STOP and leave the same image usable on the next run.
+        for nack in (0, 1, 2, 7, None):
+            peer = cocotb.start_soon(i2c_peer(dut, pins, write=payload[:6], nack=nack, stretch=720))
+            try:
+                await chip.i2c_write_register(0x29, 0x8a, payload[:6])
+            except OSError:
+                assert nack is not None and chip.last_report["status"] & 8
+                assert [r["tag"] for r in await chip.read_trace()] == [0xe0]
+            else:
+                assert nack is None
+            await peer
+            assert int(dut.uio_oe.value) == 0
+
+        peer = cocotb.start_soon(i2c_peer(dut, pins, write=b"\xa5"))
+        await chip.i2c_write_register(0x29, 0x8a, 0xa5)
+        await peer
+        peer = cocotb.start_soon(i2c_peer(dut, pins, reply=payload, stretch=720))
+        assert await chip.i2c_read_registers(0x29, 0x8a, 8) == payload
+        await peer
+        peer = cocotb.start_soon(i2c_peer(dut, pins, reply=b"\xb7"))
+        assert await chip.i2c_read_register(0x29, 0x8a) == 0xb7
+        await peer
+        assert int(dut.uio_oe.value) == 0
+    dut._log.info("PASS I2C register writes, burst reads, stretching and NACK recovery at both rates")
 
 
 async def check_profiles(dut, chip):
@@ -170,18 +200,7 @@ async def check_profiles(dut, chip):
     assert await chip.exchange(b"\x19") == b"\xc2"
     await peer
 
-    dut.uio_in.value = 255
-    pins = (4, 6)
-    await chip.select("I2C", pins=pins, frequency=400000)
-    for nack in (True, False):
-        peer = cocotb.start_soon(i2c_peer(dut, pins, 0x29, 0x8a, 0xb7, nack))
-        try:
-            data = await chip.i2c_read_register(0x29, 0x8a)
-        except OSError:
-            assert nack and chip.last_report["status"] & 8
-        else:
-            assert not nack and data == 0xb7
-        await peer
+    await check_i2c_controller(dut, chip)
     dut.uio_in.value = 255
     await chip.select("UART", direction="rx", pins=(2,))
     await check_idle_poll(chip)

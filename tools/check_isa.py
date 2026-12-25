@@ -413,6 +413,100 @@ def check_profiles():
                         assert e.stop == "HALT" and bytes(e.rx) == tx and not e.tx
 
 
+class RegisterPeer:
+    """Resolve SDA/SCL and check controller drive on every SCL rise, including ACKs."""
+    def __init__(self, address, register, *, write=b"", reply=b"", nack=None, stretch=0):
+        assert bool(write) != bool(reply)
+        # Each segment is (controller bits, target bits), with 1 meaning release.
+        # The last rising edge sets up either repeated START or STOP.
+        self.segments = []
+        self.prev = 3
+        self.segment = -1
+        self.index = 0
+        self.done = False
+        self.stretch = stretch
+        prefix = bytes((address << 1, register)) + write
+        if nack is not None and nack < len(prefix):
+            prefix = prefix[:nack+1]
+            reply = b""
+        ctrl = "".join(f"{v:08b}1" for v in prefix)
+        peer = "".join("11111111" + str(int(nack == i)) for i in range(len(prefix)))
+        self.segments.append((ctrl + str(int(bool(reply))), peer + "1"))
+        if reply:
+            ctrl, peer = f"{address:07b}11", "11111111" + str(int(nack == 2))
+            if nack is None:
+                for i, value in enumerate(reply):
+                    ctrl += "11111111" + str(int(i == len(reply)-1))
+                    peer += f"{value:08b}1"
+            self.segments.append((ctrl + "0", peer + "1"))
+
+    def sample(self, oe):
+        assert not oe & ~3
+        scl = not (oe & 2)
+        # Stretch the last byte's ninth clock, after the controller releases SCL.
+        if self.segment == len(self.segments)-1 and not self.done:
+            if scl and not self.prev & 2 and self.index == len(self.segments[-1][0])-2 and self.stretch:
+                self.stretch -= 1
+                scl = False
+        sda = int(not (oe & 1))
+        if self.segment >= 0 and not self.done:
+            ctrl, peer = self.segments[self.segment]
+            # The target changes data on falling edges and holds through SCL high.
+            pos = self.index - int(bool(self.prev & 2) and scl)
+            if 0 <= pos < len(peer):
+                sda &= int(peer[pos])
+            if not self.prev & 2 and scl:
+                assert self.index < len(ctrl), "extra SCL pulse"
+                assert int(not (oe & 1)) == int(ctrl[self.index]), (self.segment, self.index)
+                self.index += 1
+        bus = (int(scl) << 1) | sda
+        if (self.prev, bus) == (3, 2):
+            if self.segment >= 0:
+                assert self.index == len(ctrl), "early repeated START"
+            self.segment += 1
+            assert self.segment < len(self.segments), "unexpected START"
+            self.index = 0
+        elif (self.prev, bus) == (2, 3):
+            assert self.segment == len(self.segments)-1 and self.index == len(ctrl), "early STOP"
+            assert not self.stretch
+            self.done = True
+        self.prev = bus
+        return bus
+
+
+def check_i2c_controller():
+    data = bytes.fromhex("00ff8055aa01fe69")
+    for mhz in (40, 60):
+        for frequency in (100_000, 400_000):
+            words = profile_words(profile("I2C", clock_mhz=mhz, frequency=frequency, register_io=True))
+            # The old three-byte TX request must remain a read with a new compiler.
+            legacy = profile_words(profile("I2C", clock_mhz=mhz, frequency=frequency))
+            peer = RegisterPeer(0x29, 0x8a, reply=b"\xe5")
+            old = run(legacy, lambda e: peer.sample(e.oe), tx=[0x52, 0x8a, 0x53], allow=3, od=3)
+            assert peer.done and old.rx == [0xe5] and old.stop == "HALT" and not old.user
+            for count in range(1, 9):
+                for read in (True, False):
+                    if not read and count > 6:
+                        continue
+                    payload = data[:count]
+                    if read:
+                        tx = [0, count, 0x52, 0x8a, 0x53]
+                        peer = RegisterPeer(0x29, 0x8a, reply=payload, stretch=18*mhz)
+                    else:
+                        tx = [0x52, 0x8a, *payload]
+                        peer = RegisterPeer(0x29, 0x8a, write=payload, stretch=18*mhz)
+                    pipe = [3, 3]
+
+                    def sample(e):
+                        pipe.append(peer.sample(e.oe))
+                        return pipe.pop(0)
+
+                    e = run(words, sample, tx=tx, allow=3, od=3)
+                    assert peer.done and e.stop == "HALT" and not e.user and not e.tx
+                    assert bytes(e.rx) == (payload if read else b"")
+    print("PASS: I2C 1-8 byte reads and 1-6 byte writes with stretching at both rates and clocks")
+
+
 def check_i2c_target(sweep):
     """Connect two engines with independent programs and two input sampling clocks."""
     cases = 0
@@ -423,11 +517,11 @@ def check_i2c_target(sweep):
         assert target == assemble(PROGRAMS["i2c_target"], clock_mhz=mhz)
         replies = range(256) if sweep else (0, 0x80, 0xe5, 0xff)
         for frequency in (100_000, 400_000):
-            ctrl = profile_words(profile("I2C", clock_mhz=mhz, frequency=frequency))
+            ctrl = profile_words(profile("I2C", clock_mhz=mhz, frequency=frequency, register_io=True))
             tests = [(0, hold, data) for hold in (0, 18) for data in replies]
             tests += [(p, 0, 0xe5) for p in (1, 2, 3, 4)] + [(0, 1, 0), (0, 255, 0xff)]
             for policy, hold, reply in tests:
-                a = Engine(ctrl, tx=request, allow=3, od=3)
+                a = Engine(ctrl, tx=[0, 1, *request], allow=3, od=3)
                 b = Engine(target, tx=[policy, hold, reply], allow=config["allow"],
                            od=config["od"], window=config["window"])
                 pipe = [255, 255]
@@ -636,6 +730,7 @@ def main():
     check_read(nack=True)
     check_read(stuck=True)
     print(f"PASS: I2C read ID, HALT at T={normal}, stretch +720, NACK, stuck SCL")
+    check_i2c_controller()
     check_i2c_target(args.sweep)
     words = assemble(PROGRAMS["retry"])
     digest = sha256(b"".join(w.to_bytes(2, "little") for w in words)).hexdigest()

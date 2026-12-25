@@ -103,6 +103,8 @@ class ProtocolForge:
             from .pf_profiles import profile
         else:
             from pf_profiles import profile
+        if isinstance(protocol, str) and protocol.upper() == "I2C":
+            options["register_io"] = True
         config = profile(protocol, clock_mhz=self.clock_mhz, **options)
         if await self.read(2) & 0x10:
             raise RuntimeError("finish or abort the current program before switching")
@@ -141,7 +143,7 @@ class ProtocolForge:
         if not self.selected:
             raise RuntimeError("select a profile first")
         if self.selected == "I2C":
-            raise ValueError("use i2c_read_register(address, register)")
+            raise ValueError("use i2c_read_register, i2c_read_registers or i2c_write_register")
         if self.selected == "I2C_TARGET":
             raise ValueError("use arm_i2c_target(value) followed by wait()")
         if not isinstance(data, (bytes, bytearray)):
@@ -159,17 +161,36 @@ class ProtocolForge:
                 raise OSError("unexpected UART byte count, inspect last_report")
         return rx
 
-    async def i2c_read_register(self, address, register, *, polls=40000):
-        """Read one byte using a 7-bit target, 8-bit register and repeated START."""
+    def _check_i2c(self, address, register):
         if self.selected != "I2C":
             raise RuntimeError("select I2C first")
         if (type(address) is not int or not 8 <= address <= 0x77 or
                 type(register) is not int or not 0 <= register <= 255):
             raise ValueError("expected a non-reserved 7-bit address and an 8-bit register")
-        rx = await self._run_profile((address << 1, register, (address << 1) | 1), polls)
-        if len(rx) != 1:
-            raise OSError("missing I2C register data")
-        return rx[0]
+
+    async def i2c_read_register(self, address, register, *, polls=40000):
+        """Read one register and return its integer value."""
+        return (await self.i2c_read_registers(address, register, 1, polls=polls))[0]
+
+    async def i2c_read_registers(self, address, register, count, *, polls=40000):
+        """Return 1..8 bytes from one repeated-START transaction."""
+        self._check_i2c(address, register)
+        if type(count) is not int or not 1 <= count <= 8:
+            raise ValueError("expected an I2C read count of 1..8")
+        tx = (0, count, address << 1, register, (address << 1) | 1)
+        rx = await self._run_profile(tx, polls)
+        if len(rx) != count:
+            raise OSError("unexpected I2C byte count, inspect last_report")
+        return rx
+
+    async def i2c_write_register(self, address, register, value, *, polls=40000):
+        """Write an integer byte or 1..6 bytes after the register index."""
+        self._check_i2c(address, register)
+        if type(value) is int and 0 <= value <= 255:
+            value = bytes((value,))
+        if not isinstance(value, (bytes, bytearray)) or not 1 <= len(value) <= 6:
+            raise ValueError("expected an I2C byte or 1..6 data bytes")
+        await self._run_profile(bytes((address << 1, register)) + bytes(value), polls)
 
     async def arm_i2c_target(self, value, *, nack=None, stretch_us=0, xor_mask=0):
         """Arm one register read on an idle bus. Start the controller after this returns.
