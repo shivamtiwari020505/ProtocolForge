@@ -76,7 +76,7 @@ def _delay(ticks):
     return "\n".join("DELAY %d" % min(4096, left) for left in range(ticks, 0, -4096))
 
 
-def _uart(clock, baudrate=115200, direction="tx"):
+def _uart(clock, baudrate=115200, direction="tx", rx_count=1):
     if direction not in ("tx", "rx"):
         raise ValueError("UART direction must be tx or rx")
     if type(baudrate) is not int or not 1200 <= baudrate <= clock//16:
@@ -85,8 +85,15 @@ def _uart(clock, baudrate=115200, direction="tx"):
     if abs(clock - period*baudrate)*100 > 2*period*baudrate:
         raise ValueError("UART rounding error exceeds 2 percent")
     if direction == "rx":
+        if type(rx_count) is not int or not 1 <= rx_count <= 8:
+            raise ValueError("UART rx_count must be an integer from 1 to 8")
         # Qualify the first low with idle high, even when armed mid-low.
+        # A valid stop bit qualifies the next start. X counts bits, Y frames.
+        # Keep the original single-byte image and its timing.
+        setup = f"LDI Y,{rx_count}" if rx_count > 1 else ""
+        repeat = "LOOP Y,start" if rx_count > 1 else ""
         code = f"""idle: JMP LO1,idle
+{setup}
 start: JMP HI1,start
 {_delay(period//2-1)}
 JMP HI1,bad
@@ -97,6 +104,7 @@ bit: IN 1,LSB
 LOOP X,bit
 JMP LO1,bad
 PUSH
+{repeat}
 HALT
 bad: CAP 0xE1
 IRQ
@@ -189,10 +197,14 @@ def profile(protocol, *, pins=None, clock_mhz=40, **options):
         settings = {"frequency": rate, "mode": mode, "lsb_first": lsb}
         accepts_tx = True
     elif name == "UART":
+        if "rx_count" in options and options.get("direction") != "rx":
+            raise ValueError("rx_count requires UART receive mode")
         code, rate, direction = _uart(clock, **options)
         accepts_tx = direction == "tx"
         logical, allow, od = ((0,), 1, 0) if accepts_tx else ((1,), 0, 255)
         settings = {"baudrate": rate, "direction": direction}
+        if direction == "rx":
+            settings["rx_count"] = options.get("rx_count", 1)
     elif name == "I2C":
         code = _i2c(**options)
         logical, allow, od = (0, 1), 3, 3

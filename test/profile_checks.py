@@ -67,7 +67,7 @@ async def uart_peer(dut, pin, data, period):
     assert int(dut.uio_oe.value) == 0
 
 
-async def send_uart(dut, pin, data, period):
+async def send_uart(dut, pin, payload, period, *, bad_stop=None, gap=0):
     # Wait for the input program to start before driving the falling edge.
     for _ in range(2000):
         await FallingEdge(dut.clk)
@@ -75,9 +75,13 @@ async def send_uart(dut, pin, data, period):
             break
     else:
         raise AssertionError("UART receiver did not start")
-    for value in [0] + [(data >> i) & 1 for i in range(8)] + [1]:
-        dut.uio_in.value = (255 & ~(1 << pin)) | (value << pin)
-        await ClockCycles(dut.clk, period, rising=False)
+    for index, data in enumerate(payload):
+        if index and gap:
+            await ClockCycles(dut.clk, gap, rising=False)
+        for value in [0] + [(data >> i) & 1 for i in range(8)] + [int(index != bad_stop)]:
+            dut.uio_in.value = (255 & ~(1 << pin)) | (value << pin)
+            await ClockCycles(dut.clk, period, rising=False)
+    dut.uio_in.value = 255
 
 
 async def check_idle_poll(chip):
@@ -187,13 +191,46 @@ async def check_profiles(dut, chip):
         assert chip.selected == "UART" and await chip.read(2) & 16
     else:
         raise AssertionError("profile switch interrupted an active receiver")
-    await send_uart(dut, 2, 0x35, 347)
+    await send_uart(dut, 2, b"\x35", 347)
     report = await chip.wait()
     assert report["cause"] == 1 and report["rx"] == b"\x35"
     assert int(dut.uio_oe.value) == 0
-    peer = cocotb.start_soon(send_uart(dut, 2, 0xa6, 347))
+    peer = cocotb.start_soon(send_uart(dut, 2, b"\xa6", 347))
     assert await chip.exchange() == b"\xa6"
     await peer
+
+    info = await chip.select("UART", direction="rx", pins=(2,), baudrate=2_500_000, rx_count=8)
+    assert info["rx_count"] == 8
+    payload = bytes.fromhex("00ffaa558001f069")
+    peer = cocotb.start_soon(send_uart(dut, 2, payload[:3], 16, bad_stop=2))
+    try:
+        await chip.exchange(polls=200)
+    except OSError:
+        assert chip.last_report["status"] & 8 and chip.last_report["rx"] == payload[:2]
+        assert [entry["tag"] for entry in await chip.read_trace()] == [0xe1]
+    else:
+        raise AssertionError("UART accepted a bad third stop bit")
+    await peer
+    # Reuse the same image after the fault. Fill the FIFO without host service.
+    for gap in (0, 137):
+        peer = cocotb.start_soon(send_uart(dut, 2, payload, 16, gap=gap))
+        assert await chip.exchange(polls=300) == payload
+        await peer
+        assert int(dut.uio_oe.value) == 0
+
+    # A host timeout partway through a burst must leave the FIFO and run intact.
+    peer = cocotb.start_soon(send_uart(dut, 2, payload[:2], 16))
+    try:
+        await chip.exchange(polls=40)
+    except OSError as error:
+        assert "poll limit" in str(error) and chip.last_report is None
+    else:
+        raise AssertionError("UART returned an incomplete burst")
+    await peer
+    assert await chip.read(2) & 0x10 and await chip.read(15) & 15 == 2
+    await send_uart(dut, 2, payload[2:], 16)
+    report = await chip.wait()
+    assert report["cause"] == 1 and report["rx"] == payload
 
     await chip.select("JTAG", pins=(7, 6, 4, 3))
     assert await chip.read(9) == 0xd0 and await chip.read(10) == 0
