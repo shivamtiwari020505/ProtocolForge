@@ -1,6 +1,6 @@
 ## How it works
 
-ProtocolForge executes a host-loaded 128-word program to drive and sample eight bidirectional pins. Each instruction is 16 bits. At 40 MHz a clock lasts 25 ns. An independent checker measures the first selected input edge during a programmed interval. Firmware can branch on an early, on-time, late or missing response. The chip also stores up to eight timestamped trace records.
+ProtocolForge executes one host-loaded program of up to 128 words or two simultaneous programs of up to 64 words each. Both engines can sample the eight bidirectional pins. Each engine has its own drive mask, response checker and eight-entry timestamped trace. Each instruction is 16 bits. At 40 MHz a clock lasts 25 ns. Firmware can branch on an early, on-time, late or missing response.
 
 ## How to test
 
@@ -24,6 +24,12 @@ Read register 00 and expect 10 hex. To transmit A6 as an 8N1 UART frame on pin P
 ```
 1801 2801 0001 8808 5157 1001 5159 3800 5158 9007 1801 5159 0000
 ```
+
+### Concurrent operation
+
+Write command 1 to register 01 to clear both images and select A. Load A first, then write command 7 to select B and enter split mode. Load B starting at its own word zero. Give the two engines disjoint drive masks and queue each payload in its own bank. Command 6 selects A again. Command 2 starts both. Bit 5 of the dedicated outputs stays high while either engine runs.
+
+Reading register 01 returns hexadecimal D in the upper nibble. Bits 3 through 0 indicate B running, A running, split mode and B selected. Read the status and results separately in each bank. Command 8 aborts the selected engine and command 3 aborts both. Once both have stopped, command 1 returns to single mode and clears the images.
 
 ### Parallel loopback
 

@@ -3,7 +3,7 @@
 [![RTL tests](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/test.yaml/badge.svg?branch=main)](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/test.yaml)
 [![Tiny Tapeout](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/gds.yaml/badge.svg?branch=main)](https://github.com/shivamtiwari020505/ProtocolForge/actions/workflows/gds.yaml)
 
-ProtocolForge is a programmable serial and parallel I/O ASIC for Tiny Tapeout. A 16-bit instruction engine drives eight bidirectional pins. An independent circuit measures the first qualifying input edge, even while the engine is executing a delay. Firmware can use the result to change the next transaction without waiting for the host.
+ProtocolForge is a programmable serial and parallel I/O ASIC for Tiny Tapeout. Run one 128-word program or [two independent 64-word programs](#run-two-programs-together) across eight bidirectional pins. Each 16-bit engine can measure a response while executing a delay and use the result to change the next transaction without waiting for the host.
 
 **Target** · IHP 130 nm CMOS5L · 8 × 4 tiles · 40 MHz · [Pinout](info.yaml) · [Board test](docs/info.md)
 
@@ -71,7 +71,7 @@ async def demo(tt):
 print(asyncio.run(demo(tt)))
 ```
 
-Only one profile runs at a time. `select()` checks the options and pin assignments, refuses to interrupt a running program and reads back the new image. Each pin tuple follows the signal order in the firmware table. Pins are released on HALT. Provide pull-ups on I²C, 1-Wire and active-low SPI chip select, and keep UART TX idle high between runs.
+`select()` loads a single profile. It checks the options and pin assignments, refuses to interrupt a running program and reads back the new image. Each pin tuple follows the signal order in the firmware table. Pins are released on HALT. Provide pull-ups on I²C, 1-Wire and active-low SPI chip select, and keep UART TX idle high between runs.
 
 | Profile | Host operation |
 |---|---|
@@ -194,6 +194,32 @@ The independent controller sends identical probes to the [checker](examples/retr
 The stress test injects SDA lows of 1, 2, 3, 4 and 8 clocks at each age from 1 to 199 with SCL high. A complete retry follows at age 400. Under the first-edge policy, missing the pulse allows the later retry through. These synthetic pulses characterize digital sampling only. Five additional probes per image check a missing retry, a wrong address, recovery after each and rejection of SDA activity while SCL is low.
 
 For an optional area comparison, install Yosys with ABC, run `python tools/prepare_cells.py` and add `--area` to the characterization command. This maps the complete, checker-disabled and trace-disabled variants under the same constraints. It repeats 11 directed cases on the complete gate netlist and 11 with the checker removed. The trace-disabled build supplies an area estimate only. The report separates pre-layout estimates and zero-delay gate checks from physical timing.
+
+## Run two programs together
+
+Copy [pair.py](tools/pair.py) alongside the driver modules. With the 40 MHz setup above, this example transmits eight UART bytes on P0 while exchanging eight SPI bytes on P2–P5.
+
+```python
+from pair import Pair
+from pf_profiles import profile
+
+pair = Pair(chip)
+uart = profile("UART", baudrate=1_000_000, pins=(0,))
+spi = profile("SPI", frequency=500_000, mode=0, pins=(2, 3, 4, 5))
+await pair.load(uart, spi)
+await pair.start(b"UARTtest", b"SPI-test")
+a, b = await pair.wait()
+for report in (a, b):
+    if report["cause"] != 1 or report["status"] & 8:
+        raise OSError(report)
+print(b["rx"])
+```
+
+Each program addresses words 0–63 and has its own registers, eight-byte TX and RX queues, response checker and trace. Both start on the same clock and execute at the full clock rate. Both can sample any input. The driver and hardware reject overlapping drive masks. Use single mode for larger images.
+
+`pair.wait()` returns both reports, including the stop cause, PC, elapsed clocks and trace. A fault stops only its owner. A poll timeout leaves active engines running. Use `await pair.abort(0)` or `await pair.abort(1)` for one active engine, or `await pair.abort()` for both. Wait for both to stop before reloading.
+
+The [pin test](test/test_pair.py) checks UART transmission and reception alongside SPI modes 0–3, independent faults and simultaneous timing measurements. Run `yosys -s formal/pair.ys` to prove pin ownership and host interlocks with arbitrary instruction inputs.
 
 ## Programming model
 

@@ -9,21 +9,21 @@ task automatic snapshot(input integer fd);
         // Only occupied slots are defined. Pack the head into the low bits.
         tx=0; rx=0; trace=0;
         for (j=0;j<8;j=j+1) begin
-            if (j<dut.tx_count) tx[8*j+:8]=dut.tx.mem[(dut.tx.rd_ptr+j)%8];
-            if (j<dut.rx_count) rx[8*j+:8]=dut.rx.mem[(dut.rx.rd_ptr+j)%8];
-            if (j<dut.trace_level[3:0])
-                trace[40*j+:40]=dut.observer.records.mem[(dut.observer.records.rd_ptr+j)%8];
+            if (j<dut.slot_a.tx_count) tx[8*j+:8]=dut.slot_a.tx.mem[(dut.slot_a.tx.rd_ptr+j)%8];
+            if (j<dut.slot_a.rx_count) rx[8*j+:8]=dut.slot_a.rx.mem[(dut.slot_a.rx.rd_ptr+j)%8];
+            if (j<dut.slot_a.trace_level[3:0])
+                trace[40*j+:40]=dut.slot_a.observer.records.mem[(dut.slot_a.observer.records.rd_ptr+j)%8];
         end
         $fwrite(fd,"%h %h %h %h %h %h %h %h ",dut.prev,pins,pin_out,oe,
-                dut.running,dut.cause,dut.pc,dut.stamp);
-        $fwrite(fd,"%h %h %h %h %h %h %h %h %h %h %h ",dut.engine.o,dut.engine.i,
-                dut.engine.x,dut.engine.y,dut.engine.z,dut.user_irq,dut.engine.p,
-                dut.engine.d,dut.engine.link_valid,dut.engine.link_valid ? dut.engine.link : 8'd0,
-                dut.engine.held);
-        $fwrite(fd,"%h %h %h %h ",dut.tx_count,tx,dut.rx_count,rx);
-        $fdisplay(fd,"%h %h %h %h %h %h %h %h",dut.result,
-                  dut.result==1 ? dut.observer.age : 16'd0,dut.dt,dut.sample,
-                  dut.observer.watch_mask,dut.overflow,dut.trace_level,trace);
+                dut.slot_a.running,dut.slot_a.cause,dut.slot_a.pc,dut.slot_a.stamp);
+        $fwrite(fd,"%h %h %h %h %h %h %h %h %h %h %h ",dut.slot_a.engine.o,dut.slot_a.engine.i,
+                dut.slot_a.engine.x,dut.slot_a.engine.y,dut.slot_a.engine.z,dut.slot_a.user_irq,dut.slot_a.engine.p,
+                dut.slot_a.engine.d,dut.slot_a.engine.link_valid,dut.slot_a.engine.link_valid ? dut.slot_a.engine.link : 8'd0,
+                dut.slot_a.engine.held);
+        $fwrite(fd,"%h %h %h %h ",dut.slot_a.tx_count,tx,dut.slot_a.rx_count,rx);
+        $fdisplay(fd,"%h %h %h %h %h %h %h %h",dut.slot_a.result,
+                  dut.slot_a.result==1 ? dut.slot_a.observer.age : 16'd0,dut.slot_a.dt,dut.slot_a.sample,
+                  dut.slot_a.observer.watch_mask,dut.slot_a.overflow,dut.slot_a.trace_level,trace);
     end
 endtask
 

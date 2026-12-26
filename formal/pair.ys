@@ -1,0 +1,8 @@
+read_verilog -formal -DPF_PAIR_PROOF -sv src/sync_fifo.v src/pf_link.v src/pf_decode.v src/pf_engine.v src/pf_observer.v src/project.v
+prep -top tt_um_protocolforge -flatten
+async2sync
+chformal -lower
+memory_map
+opt_clean
+select -assert-min 12 t:$assert
+sat -verify -set-assumes -prove-asserts -tempinduct -seq 2 -maxsteps 5 -timeout 40

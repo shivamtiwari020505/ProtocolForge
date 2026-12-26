@@ -12,7 +12,7 @@
   "//": "Here are some of the variables you may want to change:",
 
   "//": "Spread the program memory and leave routing space for its read muxes.",
-  "PL_TARGET_DENSITY_PCT": 36,
+  "PL_TARGET_DENSITY_PCT": 42,
 
   "//": "Rebuild buffer trees after placement. Split long wires earlier to reduce antenna loading.",
   "DESIGN_REPAIR_REMOVE_BUFFERS": true,

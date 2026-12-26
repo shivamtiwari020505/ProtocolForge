@@ -21,6 +21,11 @@ jobs:
           yosys -s formal/prove.ys | tee "$RUNNER_TEMP/formal.log"
           grep -F 'Induction step proven: SUCCESS!' "$RUNNER_TEMP/formal.log"
           grep -F 'SAT proof finished - no model found: SUCCESS!' "$RUNNER_TEMP/formal.log"
+      - name: Prove concurrent pin ownership and host interlocks
+        shell: bash
+        run: |
+          yosys -s formal/pair.ys | tee "$RUNNER_TEMP/pair.log"
+          grep -F 'Induction step proven: SUCCESS!' "$RUNNER_TEMP/pair.log"
       - name: Prove compatibility with the original engine
         shell: bash
         run: |
