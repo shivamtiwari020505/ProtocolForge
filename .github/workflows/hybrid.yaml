@@ -1,0 +1,40 @@
+name: Hybrid SRAM RTL
+
+on:
+  push:
+    branches: [feature/hybrid-sram-isa]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'experiments/hybrid/**'
+      - '.github/workflows/hybrid.yaml'
+      - 'src/**'
+      - 'tools/**'
+      - 'test/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Icarus Verilog and cocotb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog
+          python -m pip install -r test/requirements.txt
+      - name: Download pinned IHP SRAM views
+        run: bash experiments/hybrid/views.sh
+      - name: Check pin compatibility
+        run: python experiments/hybrid/check.py pins
+      - name: Test mixed-width instructions and concurrent engines
+        run: python experiments/hybrid/check.py
