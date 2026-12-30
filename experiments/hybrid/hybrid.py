@@ -1,0 +1,111 @@
+"""Assembler and host loader for the isolated mixed-width prototype."""
+import pfasm
+from pair import Pair
+
+
+def number(arg, low=0, high=255):
+    n = int(arg, 0)
+    if not low <= n <= high:
+        raise ValueError(f"{arg} outside {low}..{high}")
+    return n
+
+
+def assemble(source, clock_mhz=40):
+    """Labels and branch operands use 16-bit word offsets. Tick operands start at 1."""
+    labels, lines, starts = {}, [], set()
+    size = 0
+    for raw in source.splitlines():
+        line = raw.split("#")[0].strip()
+        if ":" in line:
+            label, line = (s.strip() for s in line.split(":", 1))
+            if (not label or label[0] not in pfasm.LABEL_HEAD or label in labels or
+                    any(c not in pfasm.LABEL_CHARS for c in label)):
+                raise ValueError(f"invalid or duplicate label {label}")
+            labels[label] = size
+        if line:
+            op, *tail = line.split(None, 1)
+            args = [a.strip() for a in tail[0].split(",")] if tail else []
+            starts.add(size)
+            lines.append((op, args, line))
+            size += {"DRIVE": 2, "PULSE_IN": 4, "JMPF": 2}.get(op, 1)
+    if not 1 <= size <= 256:
+        raise ValueError("expected 1..256 words")
+    words = []
+    for op, args, line in lines:
+        if op in ("JMP", "CALL", "LOOP", "JMPF"):
+            if not args:
+                raise ValueError("missing target")
+            name = args[-1]
+            target = labels[name] if name in labels else number(name)
+            if target not in starts:
+                raise ValueError(f"target {name} is not an instruction boundary")
+        if op == "DRIVE":
+            mask, value, ticks = args
+            words.extend([0x1100 | number(mask), number(value) | (number(ticks, 1, 256)-1) << 8])
+        elif op == "PULSE_IN":
+            mask, first, second, a, b, pin, sample = args
+            a, b = number(a, 1, 256), number(b, 1, 256)
+            words.extend([0x1200 | number(mask), number(first) | number(second) << 8,
+                          (a-1) | (b-1) << 8, number(pin, 0, 7) << 9 | (number(sample, 1, a+b)-1)])
+        elif op == "JMPF":
+            cond, _ = args
+            if cond == "-":
+                raise ValueError("reserved condition")
+            words.extend([0x1300 | pfasm.CONDITIONS.index(cond), target])
+        elif op == "DELAY_US":
+            words.extend(pfasm.assemble(line, clock_mhz=clock_mhz))
+        else:
+            words.append(pfasm.encode(op, args, labels, size))
+    return words
+
+
+class HybridPair(Pair):
+    async def load(self, a, b):
+        """Each argument is a tuple of (word list, allow mask, open-drain mask)."""
+        for words, allow, od in (a, b):
+            if not 1 <= len(words) <= 256 or any(not 0 <= w <= 65535 for w in words):
+                raise ValueError("expected 1..256 unsigned 16-bit words")
+            if not 0 <= allow <= 255 or not 0 <= od <= 255:
+                raise ValueError("invalid drive mask")
+        if a[1] & b[1]:
+            raise ValueError("overlapping drive masks")
+        self.loaded = False
+        h = self.link
+        await h.write(1, 1)
+        await h.write(1, 9)
+        for index, (words, allow, od) in enumerate((a, b)):
+            await self.bank(index)
+            for w in words:
+                await h.write(6, w & 255)
+                await h.write(7, w >> 8)
+            length = await h.read(5) | ((await h.read(13) & 1) << 8)
+            if length != len(words):
+                raise OSError("length mismatch")
+            for addr, w in enumerate(words):
+                await h.write(8, addr)
+                if await h.read(6) | (await h.read(7) << 8) != w:
+                    raise OSError(f"readback mismatch in bank {index} at {addr}")
+            await h.write(10, od)
+            await h.write(9, allow)
+        await self.bank(0)
+        self.loaded = True
+
+    async def start(self, tx_a=b"", tx_b=b""):
+        if not self.loaded or await self.link.read(1) & 0xfe != 0xe2:
+            raise RuntimeError("load a stopped hybrid pair first")
+        if any(not isinstance(tx, (bytes, bytearray)) or len(tx) > 8 for tx in (tx_a, tx_b)):
+            raise ValueError("expected at most eight TX bytes per bank")
+        await self.link.write(1, 4)
+        for index, tx in ((1, tx_b), (0, tx_a)):
+            await self.bank(index)
+            for value in tx:
+                await self.link.write(13, value)
+        await self.link.start()
+
+    async def wait(self, polls=40000):
+        reports = await super().wait(polls)
+        for index, report in enumerate(reports):
+            await self.bank(index)
+            report["pc"] |= (await self.link.read(13) & 2) << 7
+        await self.bank(0)
+        return reports
