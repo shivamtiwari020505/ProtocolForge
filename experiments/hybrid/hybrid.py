@@ -39,7 +39,29 @@ def assemble(source, clock_mhz=40):
             target = labels[name] if name in labels else number(name)
             if target not in starts:
                 raise ValueError(f"target {name} is not an instruction boundary")
-        if op == "DRIVE":
+        if op == "STUFFINIT":
+            mode, = args
+            words.append(0x0200 | ("CAN", "USB").index(mode))
+        elif op in ("STUFFDUE", "STUFFEND"):
+            if args:
+                raise ValueError(f"unexpected operands: {args}")
+            words.append(0x0202 if op == "STUFFDUE" else 0x0203)
+        elif op in ("STUFFOUT", "STUFFIN"):
+            pin, = args
+            words.append((0x0210 if op == "STUFFOUT" else 0x0218) | number(pin, 0, 7))
+        elif op == "CRCINIT":
+            mode, = args
+            words.append(0x0100 | ("CAN", "USB5", "USB16").index(mode))
+        elif op == "CRCREAD":
+            part, = args
+            words.append(0x0104 | ("LO", "HI").index(part))
+        elif op == "CRCBYTE":
+            reg, = args
+            words.append(0x0106 | ("O", "I").index(reg))
+        elif op == "CRCBIT":
+            reg, bit = args
+            words.append(0x0110 | ("O", "I").index(reg) << 3 | number(bit, 0, 7))
+        elif op == "DRIVE":
             mask, value, ticks = args
             words.extend([0x1100 | number(mask), number(value) | (number(ticks, 1, 256)-1) << 8])
         elif op == "PULSE_IN":

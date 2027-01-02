@@ -8,8 +8,7 @@ from test_pair import rejected, image
 from pair import Pair
 
 
-@cocotb.test()
-async def mixed(dut):
+async def reset_host(dut):
     dut.ui_in.value = dut.rst_n.value = 0
     dut.uio_in.value = 255
     dut.ena.value = 1
@@ -23,7 +22,12 @@ async def mixed(dut):
         dut.rst_n.value = level
         for _ in range(8):
             await tick()
-    h = ProtocolForge(dut, tick=tick)
+    return ProtocolForge(dut, tick=tick), tick
+
+
+@cocotb.test()
+async def mixed(dut):
+    h, tick = await reset_host(dut)
     pair = HybridPair(h)
     a = "DIR 1,1\nDRIVE 1,0,3\n" + "PULSE_IN 1,1,0,5,4,7,4\n"*8 + "PUSH\nHALT"
     b = "DIR 2,1\nLDI X,8\nDRIVE 2,0,2\nloop: PULSE_IN 2,2,0,4,3,6,3\nLOOP X,loop\nPUSH\nHALT"
@@ -115,3 +119,204 @@ async def mixed(dut):
     await h.start()
     assert await h.read(3) == 4
     dut._log.info("PASS truncated and illegal instructions, abort isolation, legacy mode restoration")
+
+
+def reference_crc(mode, bits):
+    """Divide the complete input polynomial, independent of the RTL shift loop."""
+    width, generator = {"CAN": (15, 0xc599), "USB5": (5, 0x25),
+                        "USB16": (16, 0x18005)}[mode]
+    mask = (1 << width) - 1
+    value = int("0" + bits, 2) << width
+    if mode != "CAN":
+        value ^= mask << len(bits)
+    while value.bit_length() > width:
+        value ^= generator << (value.bit_length() - width - 1)
+    if mode == "CAN":
+        return value
+    return int(f"{value ^ mask:0{width}b}"[::-1], 2)
+
+
+@cocotb.test()
+async def crc_engines(dut):
+    h, _ = await reset_host(dut)
+    pair = HybridPair(h)
+    read = "CRCREAD LO\nPUSH\nCRCREAD HI\nPUSH\n"
+
+    def program(code):
+        return assemble(code + "HALT"), 0, 0
+
+    def check(report, value, clocks):
+        assert (report["cause"], report["rx"], report["clocks"]) == (
+            1, value.to_bytes(2, "little"), clocks), report
+
+    for bad in ("CRCINIT USB", "CRCBYTE X", "CRCBIT I,8", "CRCBIT O,-1",
+                "CRCREAD MID", "CRCINIT CAN,0"):
+        try:
+            assemble(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+    # Catalogue check values for ASCII 123456789. Load eight bytes at runtime.
+    def digits(mode, reg):
+        copy = "MOV I,O\n" if reg == "I" else ""
+        return program(f"CRCINIT {mode}\nLDI {reg},49\nCRCBYTE {reg}\n" +
+                       (f"PULL\n{copy}CRCBYTE {reg}\n" * 8) + read)
+
+    await pair.load(digits("CAN", "O"), digits("USB16", "I"))
+    await pair.start(b"23456789", b"23456789")
+    a, b = await pair.wait()
+    check(a, 0x059e, 86)
+    check(b, 0xb4c8, 94)
+    await pair.load(digits("USB5", "O"), program("CRCINIT USB16\n" + read))
+    await pair.start(b"23456789")
+    a, b = await pair.wait()
+    check(a, 0x19, 86)
+    check(b, 0, 5)
+
+    # Non-byte-aligned CAN header plus payload and 11-bit USB token. Reuse
+    # the same instructions with different host data on consecutive starts.
+    can = "CRCINIT CAN\nPULL\nCRCBYTE O\nPULL\nCRCBYTE O\nPULL\n"
+    can += "CRCBIT O,2\nCRCBIT O,1\nCRCBIT O,0\nPULL\nCRCBYTE O\n"
+    usb = "CRCINIT USB5\nPULL\nCRCBYTE O\nPULL\nMOV I,O\n"
+    usb += "CRCBIT I,0\nCRCBIT I,1\nCRCBIT I,2\n"
+    await pair.load(program(can + read), program(usb + read))
+    for identifier, data, token in [(0, 0, 0), (0x321, 0xa5, 0x64d), (2047, 255, 2047)]:
+        header = f"0{identifier:011b}0000001"
+        tx = bytes([int(header[:8], 2), int(header[8:16], 2), 0xf8 | int(header[16:], 2), data])
+        await pair.start(tx, token.to_bytes(2, "little"))
+        a, b = await pair.wait()
+        check(a, reference_crc("CAN", header + f"{data:08b}"), 36)
+        check(b, reference_crc("USB5", f"{token:011b}"[::-1]), 19)
+
+    # Reads must not consume the accumulator. Reinitialization changes mode.
+    await pair.load(program("CRCINIT CAN\nLDI O,165\nCRCBYTE O\n" + read +
+                            "CRCBYTE O\n" + read + "CRCINIT USB5\n" + read),
+                    program("CRCINIT USB16\nLDI I,165\nCRCBYTE I\nPUSH\n"))
+    await pair.start()
+    a, b = await pair.wait()
+    assert a["cause"] == b["cause"] == 1 and b["rx"] == b"\xa5"
+    assert a["rx"] == b"".join(reference_crc("CAN", "10100101"*n).to_bytes(2, "little")
+                              for n in (1, 2)) + bytes(2)
+
+    for invalid in (0x0103, 0x0108, 0x0104, 0x0106, 0x0110):
+        await pair.load(([invalid, 0], 0, 0), program("CRCINIT CAN\n" + read))
+        await pair.start()
+        a, b = await pair.wait()
+        assert (a["cause"], a["pc"], a["clocks"]) == (4, 0, 0), a
+        check(b, 0, 5)
+    await h.write(1, 1)
+    await h.write(6, 0)
+    await h.write(7, 1)
+    await h.start()
+    assert await h.read(3) == 4
+    dut._log.info("PASS concurrent CAN CRC-15, USB CRC-5/16, bit feeds, timing and isolation")
+
+
+def expected_slots(mode, data):
+    """Model the wire history independently, including the last mandatory slot."""
+    wire, slots = "", {}
+    t = 13
+    for index, byte in enumerate(data):
+        bits = f"{byte:08b}"
+        for position, bit in enumerate(bits if mode == "CAN" else bits[::-1]):
+            slots[t] = int(bit)
+            wire += bit
+            t += 3
+            if position == 7:
+                # Branch, FIFO and CRC between bytes. At the end of the
+                # field only the pending-bit query and branch remain.
+                t += 11 if index+1 < len(data) else 3
+            if mode == "CAN" and wire.endswith(("00000", "11111")):
+                inserted = 1 - int(bit)
+            elif mode == "USB" and wire.endswith("111111"):
+                inserted = 0
+            else:
+                continue
+            slots[t] = inserted
+            wire += str(inserted)
+            t += 3
+    return slots
+
+
+def stream_program(mode, tx):
+    """Two bytes, with the same slot cadence on the transmitter and receiver."""
+    crc = "CAN" if mode == "CAN" else "USB16"
+    prefix = "DIR 1,1" if tx else "DELAY 4"
+    code = f"{prefix}\nSTUFFINIT {mode}\nCRCINIT {crc}\n"
+    slot = "STUFFOUT 0" if tx else "STUFFIN 7"
+    for n in range(2):
+        if tx:
+            code += "PULL\nCRCBYTE O\n"
+        else:
+            code += "DELAY 9\n" if n == 0 else "CRCBYTE I\nPUSH\n"
+        code += (f"LDI X,8\nbit{n}: {slot}\nJMP EQ,skip{n}\nLOOP X,bit{n}\n"
+                 f"JMP AL,next{n}\nskip{n}: JMP AL,bit{n}\nnext{n}:\n")
+    code += f"STUFFDUE\nJMP NE,end\n{slot}\nend: STUFFEND\n"
+    if not tx:
+        code += "CRCBYTE I\nPUSH\n"
+    return assemble(code + "CRCREAD LO\nPUSH\nCRCREAD HI\nPUSH\nHALT"), int(tx), 0
+
+
+@cocotb.test()
+async def stuffing(dut):
+    h, tick = await reset_host(dut)
+    pair = HybridPair(h)
+    for bad in ("STUFFINIT USB5", "STUFFIN 8", "STUFFOUT -1", "STUFFEND 0", "STUFFDUE 1"):
+        try:
+            assemble(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+    for mode in ("CAN", "USB"):
+        await pair.load(stream_program(mode, True), stream_program(mode, False))
+        # Cross-byte runs, opposite runs sharing a CAN stuff bit, USB SYNC,
+        # long zero runs, alternating data and mandatory terminal stuffing.
+        for data in (b"\x00\x00", b"\xff\xff", b"\x07\xff", b"\x80\x1f",
+                     b"\xaa\x55", b"\xf8\x00", b"\x55\xc0", b"\x55\xfc", b"\x55\x1f"):
+            slots = expected_slots(mode, data)
+            await pair.start(data)
+            for t in range(max(slots)+1):
+                wire = int(dut.uio_out.value) & 1
+                assert int(dut.uio_oe.value) == 1
+                if t in slots:
+                    assert wire == slots[t], (mode, data, t, wire, slots)
+                # Two input flops plus the sample edge put RX three clocks behind.
+                dut.uio_in.value = wire << 7
+                await tick()
+            a, b = await pair.wait()
+            payload = "".join(f"{v:08b}" if mode == "CAN" else f"{v:08b}"[::-1] for v in data)
+            crc = reference_crc("CAN" if mode == "CAN" else "USB16", payload).to_bytes(2, "little")
+            assert (a["cause"], a["rx"]) == (1, crc), (mode, data, a)
+            assert (b["cause"], b["rx"]) == (1, data + crc), (mode, data, b)
+
+    for mode, run, bus in (("CAN", 5, 0), ("CAN", 5, 255), ("USB", 6, 255)):
+        dut.uio_in.value = bus
+        prefix = f"STUFFINIT {mode}\n" + "STUFFIN 7\n"*run
+        for end in ("STUFFIN 7", "STUFFEND", "HALT", "STUFFINIT CAN"):
+            await pair.load((assemble(prefix + end), 0, 0), (assemble("DELAY 20\nHALT"), 0, 0))
+            await pair.start()
+            a, b = await pair.wait()
+            assert (a["cause"], a["pc"], b["cause"]) == (10, run+1, 1), (a, b)
+    # Pin permissions and open-drain release still apply to inserted bits.
+    ones = assemble("SET 1,1\nDIR 1,1\nSTUFFINIT CAN\nLDI O,255\n" + "STUFFOUT 0\n"*6 +
+                    "STUFFEND\nHALT")
+    await pair.load((ones, 1, 1), (ones, 0, 0))
+    await pair.start()
+    for t in range(12):
+        assert int(dut.uio_oe.value) == int(t in (9, 10)), (t, dut.uio_oe.value)
+        await tick()
+    a, b = await pair.wait()
+    assert a["cause"] == b["cause"] == 1
+    for invalid in (0x0204, 0x0202, 0x0203, 0x0210, 0x0218):
+        await pair.load(([invalid, 0], 1, 0), ([0], 0, 0))
+        await pair.start()
+        a, b = await pair.wait()
+        assert (a["cause"], a["clocks"], b["cause"]) == (4, 0, 1)
+    await h.write(1, 1)
+    await h.write(6, 0)
+    await h.write(7, 2)
+    await h.start()
+    assert await h.read(3) == 4
+    dut._log.info("PASS CAN and USB stuffing, destuffing, CRC loopback and invalid streams")
