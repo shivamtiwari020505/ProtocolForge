@@ -1,7 +1,26 @@
-# Hybrid SRAM RTL simulation
+# Hybrid SRAM simulation and physical checks
 
 This experiment uses eight IHP 64×16 SRAM macros and supports instructions
-spanning one, two or four 16-bit words. The default build still uses `src/`.
+spanning one, two or four 16-bit words. The unmodified local manifest selects
+the legacy RTL. The GDS workflow stages the hybrid RTL before hardening.
+
+## Physical build
+
+On this branch, the `gds` workflow builds the 8×4 hybrid design at 40 MHz.
+It checks out the pinned [Tiny Tapeout SRAM example](https://github.com/TinyTapeout/ttihp-cmos5l-sram-example/tree/15ac9bc8560384d1ca7b24e5df0b7b82357d98db)
+and verifies the three power-grid support files. Run `stage_gds.py` only
+in a disposable checkout. It replaces the manifest, configuration and RTL
+there. The workflow logs the hashes of the synthesis inputs.
+
+The initial PDN check precedes stripe extension. The final audit requires
+both grids connected, all eight macros and all 24 supply connections.
+Any Magic obstruction markers must match exported supply stripes over
+empty SRAM Metal4 in GDS. The audit also checks routed DRC, LVS, antenna,
+electrical limits and setup/hold across fast, typical and slow corners.
+Require the GDS audit, Tiny Tapeout precheck, gate simulation and hybrid
+RTL jobs to pass on the same commit before treating it as qualified.
+
+## RTL simulation
 
 Run from the repository root on Linux with Icarus Verilog, GNU Make, curl
 and a Python environment containing the packages in `test/requirements.txt`.

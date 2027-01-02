@@ -31,6 +31,8 @@ VERILOG_SOURCES += $(wildcard $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog
 VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_stdcell.v
 
 # this gets copied in by the GDS action workflow
+VERILOG_SOURCES += $(PWD)/../build/hybrid/RM_IHPSG13_1P_core_behavioral.v
+VERILOG_SOURCES += $(PWD)/../build/hybrid/RM_IHPSG13_1P_64x16_c2.v
 VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
 
 endif
@@ -44,6 +46,10 @@ TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix:
 COCOTB_TEST_MODULES = test_pair,test
+ifeq ($(GATES),yes)
+export PYTHONPATH := $(PWD)/../experiments/hybrid:$(PWD)/../tools:$(PYTHONPATH)
+COCOTB_TEST_MODULES = test_pair,test,test_hybrid,test_dynamic_can
+endif
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim

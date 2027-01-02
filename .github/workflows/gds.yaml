@@ -2,42 +2,51 @@ name: gds
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/hybrid-sram-isa]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   gds:
     runs-on: ubuntu-26.04
+    outputs:
+      built: ${{ steps.built.outputs.ready }}
     steps:
       - name: checkout repo
         uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
+
+      - name: Fetch Tiny Tapeout SRAM power support
+        uses: actions/checkout@v7
+        with:
+          repository: TinyTapeout/ttihp-cmos5l-sram-example
+          ref: 15ac9bc8560384d1ca7b24e5df0b7b82357d98db
+          path: build/tt-sram
+          persist-credentials: false
+
+      - name: Select the hybrid design in this disposable checkout
+        run: python3 experiments/hybrid/stage_gds.py --disposable-checkout build/tt-sram
 
       - name: Build GDS
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
 
-      - name: Check final fanout and antenna violations
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import csv
+      - id: built
+        run: echo "ready=true" >> "$GITHUB_OUTPUT"
 
-          with open("runs/wokwi/final/metrics.csv", newline="") as report:
-              metrics = {row["Metric"]: row["Value"] for row in csv.DictReader(report)}
-          for name in ("design__max_fanout_violation__count", "route__antenna_violation__count"):
-              if name not in metrics:
-                  raise SystemExit(f"Missing final metric {name}")
-              count = int(metrics[name])
-              print(f"{name} = {count}")
-              if count != 0:
-                  raise SystemExit(f"Routed design failed {name} with {count} violations")
-          PY
+      - name: Audit the finished layout
+        run: |
+          python3 -m pip install klayout
+          python3 experiments/hybrid/audit_gds.py
 
   precheck:
     needs: gds
+    if: ${{ !cancelled() && needs.gds.outputs.built == 'true' }}
     runs-on: ubuntu-26.04
     steps:
       - name: Run Tiny Tapeout Precheck
@@ -45,12 +54,16 @@ jobs:
 
   gl_test:
     needs: gds
+    if: ${{ !cancelled() && needs.gds.outputs.built == 'true' }}
     runs-on: ubuntu-26.04
     steps:
       - name: checkout repo
         uses: actions/checkout@v7
         with:
           submodules: recursive
+
+      - name: Download pinned IHP SRAM simulation models
+        run: bash experiments/hybrid/views.sh
 
       - name: GL test
         uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
