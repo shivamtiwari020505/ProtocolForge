@@ -1,0 +1,6 @@
+# Prove combinational control invariants for arbitrary inputs and state.
+read_verilog -DPF_HYBRID_CONTROL src/pf_decode.v experiments/hybrid/pf_engine.v
+prep -top pf_engine -flatten
+async2sync
+opt
+sat -verify -seq 1 -prove far_jump_ok 1 -prove target_ok 1

@@ -29,9 +29,11 @@ async def reset_host(dut):
 async def mixed(dut):
     h, tick = await reset_host(dut)
     pair = HybridPair(h)
-    a = "DIR 1,1\nDRIVE 1,0,3\n" + "PULSE_IN 1,1,0,5,4,7,4\n"*8 + "PUSH\nHALT"
+    a = ("DIR 1,1\nLDI X,8\nDELAY 2\nloop: PULSE_IN 1,1,0,5,3,7,4\n"
+         "LOOP X,loop\nPUSH\nHALT")
     b = "DIR 2,1\nLDI X,8\nDRIVE 2,0,2\nloop: PULSE_IN 2,2,0,4,3,6,3\nLOOP X,loop\nPUSH\nHALT"
-    old = "DIR 1,1\nDELAY 3\n" + "SET 1,1\nDELAY 2\nIN 7,MSB\nDELAY 1\nSET 1,0\nDELAY 3\n"*8 + "PUSH\nHALT"
+    old = ("DIR 1,1\nLDI X,8\nDELAY 2\nloop: SET 1,1\nDELAY 2\nIN 7,MSB\n"
+           "DELAY 1\nSET 1,0\nDELAY 2\nLOOP X,loop\nPUSH\nHALT")
     for bad in ("JMP AL,2\nDRIVE 1,1,2", "JMPF AL,1", "DRIVE 256,0,1",
                 "PULSE_IN 1,1,0,1,1,0,3", "DRIVE 1,1,0", "HALT\n"*257):
         try:
@@ -73,7 +75,7 @@ async def mixed(dut):
     expected = await observe(baseline, False)
     await pair.load((assemble(a), 1, 0), (assemble(b), 2, 0))
     assert await observe(pair, True) == expected
-    dut._log.info("PASS identical 78-clock wave and RX, %d -> %d words, concurrent B finished in 70 clocks",
+    dut._log.info("PASS identical 78-clock wave and RX with loops, %d -> %d words, concurrent B finished in 70 clocks",
                   len(assemble(old)), len(assemble(a)))
 
     # Reach the last four words via a far jump. A falls through to 256,
@@ -119,6 +121,110 @@ async def mixed(dut):
     await h.start()
     assert await h.read(3) == 4
     dut._log.info("PASS truncated and illegal instructions, abort isolation, legacy mode restoration")
+
+
+@cocotb.test()
+async def jmpf_pins(dut):
+    """Check every legal far condition, both branch paths and pin side effects."""
+    h, tick = await reset_host(dut)
+    pair = HybridPair(h)
+    names = ("AL EQ NE TXDATA TXEMPTY RXSPACE RXFULL " +
+             " ".join(f"{level}{pin}" for level in ("LO", "HI") for pin in range(8)) +
+             " BUSY EARLY PASS LATE MISS").split()
+    outcomes = {name: set() for name in names}
+    # State, response window, time of rising input, open-drain mask, FIFO fill.
+    for state, window, edge, od, full in (
+        ("BUSY", (1, 50, 100), None, 0, False),
+        ("PASS", (1, 2, 10), 0, 255, True),
+        ("EARLY", (2, 4, 10), 0, 0x55, False),
+        ("LATE", (1, 1, 10), 2, 0xaa, True),
+        ("MISS", (1, 1, 2), None, 255, False),
+    ):
+        bus = 0x55 if edge is None else 0xaa
+        taken = {"AL", state, "NE" if full else "EQ", "TXDATA" if full else "TXEMPTY",
+                 "RXFULL" if full else "RXSPACE"}
+        taken.update(("HI" if bus & (1 << pin) else "LO") + str(pin) for pin in range(8))
+        code = ["SET 255,1", "DIR 255,1", "ARM 7,RISE", "DELAY 4", f"CMP X,{int(full)}"]
+        if full:
+            code += ["PUSH"] * 8
+        for name in names:
+            outcomes[name].add(name in taken)
+            # A bad decision stops at a distinct PC. Correct paths never retire
+            # a HALT until the final success address.
+            if name in taken:
+                code += [f"JMPF {name},ok_{name}", "HALT", f"ok_{name}:"]
+            else:
+                code.append(f"JMPF {name},fault")
+        words = assemble("\n".join(code + ["HALT", "fault: HALT"]))
+        dut.uio_in.value = bus & 127
+        await pair.load((words, 255, od), ([0], 0, 0))
+        await h.window(*window)
+        await pair.start(b"\x81" if full else b"")
+        clocks = 8 + 8*int(full) + len(names)
+        for t in range(clocks + 1):
+            if t == edge:
+                dut.uio_in.value = bus
+            expected = 255 ^ od
+            assert int(dut.uio_out.value) == expected, (state, t, dut.uio_out.value)
+            assert int(dut.uio_oe.value) == (expected if 1 <= t < clocks else 0), (
+                state, t, dut.uio_oe.value)
+            await tick()
+        a, b = await pair.wait()
+        assert (a["cause"], a["pc"], a["clocks"]) == (1, len(words)-2, clocks), a
+        assert a["rx"] == bytes(8 if full else 0) and not a["trace"] and b["cause"] == 1
+    assert outcomes.pop("AL") == {True}
+    assert all(paths == {False, True} for paths in outcomes.values())
+
+
+@cocotb.test()
+async def control_targets(dut):
+    h, tick = await reset_host(dut)
+    pair = HybridPair(h)
+    for op, base in (("CALL ", 0xc000), ("LOOP X,", 0x9000), ("LOOP Y,", 0x9800)):
+        for addr in (0, 127, 128, 255):
+            words = assemble(f"{op}{addr}\n" + "HALT\n"*255)
+            assert len(words) == 256 and words[0] == base | addr
+    for bad in ("CALL 2\nPULSE_IN 1,1,0,1,1,0,1\nHALT",
+                "LOOP X,2\nDRIVE 1,0,1", "CALL 256", "LOOP Y,256",
+                "CALL 0,0", "LOOP O,0", "JMP EQ,128\n" + "HALT\n"*128):
+        try:
+            assemble(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+    # A calls the last word from both sides of 127, loops at 128 and returns
+    # to 130. B calls 127 and exhausts Y at 255 without wrapping to word 0.
+    a = ("SET 1,1\nDIR 1,1\nLDI X,3\nCALL last\nJMPF AL,high\n" + "HALT\n"*122 +
+         "high: LOOP X,high\nCALL last\nHALT\n" + "HALT\n"*124 + "last: RET")
+    b = ("LDI Y,3\nCALL sub\nLOOP Y,top\n" + "HALT\n"*124 +
+         "sub: RET\n" + "HALT\n"*127 + "top: LOOP Y,top")
+    await pair.load((assemble(a), 1, 0), (assemble(b), 0, 0))
+    await pair.start()
+    for t in range(12):
+        assert int(dut.uio_out.value) == 1 and int(dut.uio_oe.value) == int(1 <= t < 11)
+        await tick()
+    ra, rb = await pair.wait()
+    assert (ra["cause"], ra["pc"], ra["clocks"]) == (1, 130, 11), ra
+    assert (rb["cause"], rb["pc"], rb["clocks"]) == (3, 256, 6), rb
+
+    # The low bit of the JMP condition is not a high address bit.
+    short = assemble("CMP X,0\nJMP EQ,ok\nHALT\nok: HALT")
+    await pair.load((short, 0, 0), ([0xc0ff], 0, 0))
+    await pair.start()
+    ra, rb = await pair.wait()
+    assert (ra["cause"], ra["pc"]) == (1, 3)
+    assert (rb["cause"], rb["pc"]) == (3, 255)
+
+    for invalid in (0x9100, 0x9900, 0xc100, 0x131d, 0x131e, 0x131f):
+        await pair.load(([invalid, 0], 0, 0), ([0], 0, 0))
+        await pair.start()
+        ra, _ = await pair.wait()
+        assert (ra["cause"], ra["clocks"]) == (4, 0), ra
+    for word in (0x9080, 0x9880, 0xc080):
+        await h.load(word.to_bytes(2, "little"))
+        await h.start()
+        assert (await h.wait())["cause"] == 4
 
 
 def reference_crc(mode, bits):

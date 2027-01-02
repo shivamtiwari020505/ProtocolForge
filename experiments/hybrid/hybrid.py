@@ -39,7 +39,14 @@ def assemble(source, clock_mhz=40):
             target = labels[name] if name in labels else number(name)
             if target not in starts:
                 raise ValueError(f"target {name} is not an instruction boundary")
-        if op == "STUFFINIT":
+        if op in ("SHL", "CAPREG"):
+            if args != (["O"] if op == "SHL" else ["I"]):
+                raise ValueError(f"invalid register for {op}")
+            words.append(0x0300 if op == "SHL" else 0x0301)
+        elif op == "CHECK":
+            tx, rx = args
+            words.append(0x0340 | number(tx, 0, 7) << 3 | number(rx, 0, 7))
+        elif op == "STUFFINIT":
             mode, = args
             words.append(0x0200 | ("CAN", "USB").index(mode))
         elif op in ("STUFFDUE", "STUFFEND"):
@@ -74,6 +81,13 @@ def assemble(source, clock_mhz=40):
             if cond == "-":
                 raise ValueError("reserved condition")
             words.extend([0x1300 | pfasm.CONDITIONS.index(cond), target])
+        elif op == "CALL":
+            if len(args) != 1:
+                raise ValueError("CALL requires one target")
+            words.append(0xc000 | target)
+        elif op == "LOOP":
+            counter, _ = args
+            words.append(0x9000 | ("X", "Y").index(counter) << 11 | target)
         elif op == "DELAY_US":
             words.extend(pfasm.assemble(line, clock_mhz=clock_mhz))
         else:
@@ -112,14 +126,18 @@ class HybridPair(Pair):
         await self.bank(0)
         self.loaded = True
 
-    async def start(self, tx_a=b"", tx_b=b""):
+    async def start(self, tx_a=b"", tx_b=b"", *, args_a=b"", args_b=b""):
         if not self.loaded or await self.link.read(1) & 0xfe != 0xe2:
             raise RuntimeError("load a stopped hybrid pair first")
         if any(not isinstance(tx, (bytes, bytearray)) or len(tx) > 8 for tx in (tx_a, tx_b)):
             raise ValueError("expected at most eight TX bytes per bank")
+        if any(not isinstance(v, (bytes, bytearray)) or len(v) > 2 for v in (args_a, args_b)):
+            raise ValueError("expected at most two argument bytes per bank")
         await self.link.write(1, 4)
-        for index, tx in ((1, tx_b), (0, tx_a)):
+        for index, tx, args in ((1, tx_b, args_b), (0, tx_a, args_a)):
             await self.bank(index)
+            for addr, value in enumerate(args, 2):
+                await self.link.write(addr, value)
             for value in tx:
                 await self.link.write(13, value)
         await self.link.start()

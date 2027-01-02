@@ -9,6 +9,8 @@ module pf_engine (
     input  wire        new_image, start, abort_run, clear_flags,
     input  wire [8:0]  length,
     input  wire        hybrid,
+    input  wire [1:0]  arg_write,
+    input  wire [7:0]  arg_data,
     input  wire [47:0] ext,
     output wire [7:0]  fetch,
     input  wire [15:0] word, wait_limit,
@@ -28,9 +30,10 @@ module pf_engine (
     localparam HALT = 4'd1, ABORTED = 4'd2, FETCH_OOB = 4'd3,
                ILLEGAL = 4'd4, WAIT_TIMEOUT = 4'd5, TX_EMPTY = 4'd6,
                RX_FULL = 4'd7, LINK_ERR = 4'd8, ARM_BUSY = 4'd9,
-               STUFF_ERROR = 4'd10;
+               STUFF_ERROR = 4'd10, ECHO_ERROR = 4'd11;
 
     reg [7:0] o, i, x, y;
+    reg [1:0] arg_valid;
     reg [8:0] link;
     reg [7:0] p, d, oe;
     reg       z, link_valid;
@@ -42,6 +45,9 @@ module pf_engine (
     wire drive_for = hybrid && word[15:8] == 8'h11;
     wire pulse_in = hybrid && word[15:8] == 8'h12;
     wire jump_far = hybrid && word[15:8] == 8'h13;
+    wire shift_o = hybrid && word == 16'h0300;
+    wire cap_i = hybrid && word == 16'h0301;
+    wire echo_check = hybrid && word[15:6] == 10'h00d;
     // One serial LFSR per engine. Align all feedback taps to bit 15.
     localparam CRC_CAN = 2'd0, CRC_USB5 = 2'd1, CRC_USB16 = 2'd2, CRC_OFF = 2'd3;
     reg [1:0] crc_mode;
@@ -84,7 +90,12 @@ module pf_engine (
     wire stuff_wire = stuff_rx ? pins[word[2:0]] : stuff_due ? !stuff_last : stuff_data;
     wire stuff_fault = stuff_due && ((stuff_rx && stuff_wire == stuff_last) ||
                                     stuff_end || stuff_init || word == 0);
-    wire [8:0] target = jump_far ? {1'b0,ext[7:0]} : {2'b0,word[6:0]};
+    // CALL and LOOP have a spare bit above the legacy address. For JMP
+    // that same bit belongs to the condition and must never reach the PC.
+    wire wide_target = hybrid && (word[15:8] == 8'hc0 ||
+                                  word[15:8] == 8'h90 || word[15:8] == 8'h98);
+    wire [8:0] target = jump_far ? {1'b0,ext[7:0]} :
+                        {1'b0,wide_target && word[7],word[6:0]};
     wire [2:0] pin = word[10:8];
     wire [2:0] wait_pin = word[9:7];
     wire [4:0] cond = jump_far ? word[4:0] : word[11:7];
@@ -139,8 +150,10 @@ module pf_engine (
         reason = 0;
         if (abort_run)                         reason = ABORTED;
         else if (pc >= length || pc_inc > length) reason = FETCH_OOB;
-        else if (!(legal || drive_for || valid_pulse || valid_jump || valid_crc || valid_stuff))
+        else if (!(legal || wide_target || drive_for || valid_pulse || valid_jump || valid_crc ||
+                   valid_stuff || shift_o || cap_i || echo_check))
             reason = ILLEGAL;
+        else if (echo_check && p[word[5:3]] != pins[word[2:0]]) reason = ECHO_ERROR;
         else if (stuff_fault)                   reason = STUFF_ERROR;
         else if (word == 0)                    reason = HALT;
         else if (word == 1 && tx_empty)        reason = TX_EMPTY;
@@ -166,12 +179,13 @@ module pf_engine (
         next_d = d;
         case (op)
             4'h0: if (stuff_tx) next_p[word[2:0]] = stuff_wire;
-            // WRITE selects the matching bit of O for each enabled lane.
-            // SET broadcasts its immediate level. Both use the same OE path.
-            4'h1: next_p = (p & ~imm) |
-                           (imm & (drive_for ? ext[7:0] :
-                                   pulse_in ? (held[8:0] < phase2 ? ext[7:0] : ext[15:8]) :
-                                   word[10] ? o : {8{word[11]}}));
+            // Only SET, WRITE, DRIVE and PULSE_IN own this write path.
+            // In particular, JMPF shares the opcode but has no pin mask.
+            4'h1: if (legal || drive_for || pulse_in)
+                next_p = (p & ~imm) |
+                         (imm & (drive_for ? ext[7:0] :
+                                 pulse_in ? (held[8:0] < phase2 ? ext[7:0] : ext[15:8]) :
+                                 word[10] ? o : {8{word[11]}}));
             4'h2: next_d = word[11] ? d | imm : d & ~imm;
             4'h3: next_p[pin] = word[11] ? o[0] : o[7];
             default: begin end
@@ -254,6 +268,7 @@ module pf_engine (
             link <= 0;
             link_valid <= 0;
             z <= 0;
+            arg_valid <= 0;
             o <= 0;
             i <= 0;
             x <= 0;
@@ -271,14 +286,25 @@ module pf_engine (
             link <= 0;
             link_valid <= 0;
             z <= 0;
-            o <= 0;
-            i <= 0;
+            // One-shot arguments reuse the stopped shift registers. A new
+            // image or a subsequent run without arguments starts at zero.
+            arg_valid <= 0;
+            o <= start && arg_valid[0] ? o : 8'd0;
+            i <= start && arg_valid[1] ? i : 8'd0;
             x <= 0;
             y <= 0;
             p <= 0;
             d <= 0;
             oe <= 0;
         end else begin
+            if (arg_write[0]) begin
+                o <= arg_data;
+                arg_valid[0] <= 1;
+            end
+            if (arg_write[1]) begin
+                i <= arg_data;
+                arg_valid[1] <= 1;
+            end
             if (clear_flags) begin
                 user_irq <= 0;
                 cause <= 0;
@@ -295,7 +321,9 @@ module pf_engine (
                 d <= next_d;
                 oe <= allow_mask & next_d & ~(od_mask & next_p);
                 case (op)
-                    4'h0: if (crc_op) begin
+                    4'h0: if (shift_o || cap_i || echo_check) begin
+                        if (shift_o) o <= {o[6:0],1'b0};
+                    end else if (crc_op) begin
                         if (crc_read) i <= word[0] ? crc_result[15:8] : crc_result[7:0];
                     end else if (stuff_op) begin
                         if (stuff_slot || stuff_query) z <= stuff_due;
@@ -337,6 +365,17 @@ module pf_engine (
             end
         end
     end
+`ifdef PF_HYBRID_CONTROL
+    // Decode the inputs independently of the execution enables under test.
+    // The one-step proof leaves the current architectural state unconstrained.
+    (* keep *) wire far_jump_ok = !(hybrid && word[15:8] == 8'h13) ||
+        (next_p == p && next_d == d && !tx_pop && !rx_push && !stall &&
+         next_pc == (take_branch ? {1'b0,ext[7:0]} : pc + 9'd2));
+    (* keep *) wire target_ok =
+        (!(hybrid && ((op == 4'hc && word[11:8] == 0) ||
+                      (op == 4'h9 && word[10:8] == 0))) || target == {1'b0,word[7:0]}) &&
+        (op != 4'h7 || target == {2'b0,word[6:0]});
+`endif
 `ifdef PF_ENGINE_PROOF
     `include "formal/parallel_assertions.svh"
 `endif

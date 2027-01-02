@@ -14,10 +14,101 @@ python3 experiments/hybrid/check.py
 
 The first command downloads pinned public IHP views into `build/hybrid/`.
 The second runs the pin-level testbench. The third runs the mixed-width,
-CRC, stuffing and paired-engine cocotb tests. Use `check.py quick` to skip the legacy pair suite.
+CRC, stuffing, paired-engine and dynamic CAN cocotb tests. Use `check.py quick`
+to run only the tests in `test_hybrid.py`.
 
 These commands cover RTL simulation only. The optional mapped and routed
 checks require separately generated netlists and standard-cell models.
+
+## Control flow
+
+The hybrid assembler uses absolute 16-bit word offsets in each 256-word
+bank. Labels must point to instruction starts. Raw images must also avoid
+branching into extension words.
+
+| Instruction | Words | Target range |
+| --- | ---: | --- |
+| `JMP condition,target` | 1 | 0–127 |
+| `JMPF condition,target` | 2 | 0–255 |
+| `CALL target` | 1 | 0–255 |
+| `LOOP X,target` or `LOOP Y,target` | 1 | 0–255 |
+
+`JMPF` retires in one clock and leaves the pin levels and enables unchanged
+on both paths. A false condition skips the extension word. In hybrid mode,
+`CALL` and `LOOP` use bit 7 for the high address bit. Their encodings for
+targets below 128 are unchanged. Legacy mode still rejects the extended
+encodings. Falling through word 255 stops at PC 256 with cause 3.
+
+Run `yosys -s experiments/hybrid/control.ys` from the repository root for
+a one-step proof of pin and FIFO preservation on far jumps and target
+decoding on jumps, calls and loops. The cocotb tests check the resulting
+branch decisions and pin behaviour over multiple clocks.
+
+## Dynamic Classical CAN
+
+Use a 40 MHz hybrid design and an isolated digital TXD/RXD test link with
+one sender and an acknowledging peer. The default pins are P0 for TXD and
+P1 for RXD. Both directions need the TXD pin because the receiver drives ACK.
+Keep TXD pulled high when idle. Never connect GPIO directly to CANH or CANL.
+Use a compatible CAN transceiver for physical testing.
+
+Add `tools/` and `experiments/hybrid/` to the Python module path. With a
+reset board and a `ProtocolForge` link, load a direction once and change
+identifiers and payloads on each run.
+
+```python
+from dynamic_can import DynamicCAN
+
+can = DynamicCAN(link)
+await can.load("tx", bitrate=500_000, pins=(0, 1))
+await can.send(0x123, b"\xa5\x5a")
+await can.send(9)
+await can.send(0x456, bytes(range(8)))
+
+await can.load("rx", bitrate=500_000, pins=(0, 1))
+identifier, data = await can.receive()
+```
+
+The 104-word sender and 101-word receiver each occupy one engine. Select
+`500_000` or `1_000_000` bit/s, giving 80 or 40 clocks per bit. The programs
+sample the synchronized bus at 80% of the bit period. Both use the hardware
+CRC-15 and stuffing operations. The sender checks the bus echo and ACK.
+The receiver validates the base data header, length, stuffing, CRC and CRC
+delimiter before driving a one-bit ACK. It checks the ACK echo, delimiter,
+EOF and intermission before reporting success. On failure the driver raises
+`OSError`. Inspect `can.last_report` for diagnostic details. Discard partial
+FIFO data from failed frames.
+
+Each run handles one 11-bit identifier and 0–8 data bytes. Arm the receiver
+while idle, before the start of frame. Its default wait limit is 65,535
+clocks (about 1.64 ms). A timeout releases TXD. This bench profile assumes
+matched bit timing. It does not implement arbitration, resynchronization,
+automatic retries, error frames, error confinement, extended or remote frames,
+or CAN FD. Keep it off shared networks.
+
+### Using the second engine
+
+`DynamicCAN.load` puts a HALT in bank B. To run another program at the
+same time, load `can_image("tx")` and the other image with `HybridPair.load`.
+Start with `await pair.start(data, other_data, args_a=tx_args(identifier, data))`.
+Do not refill the CAN FIFO mid-frame. Check the first report with
+`can_result(report, "tx")`. For reception, use `can_image("rx")`, leave
+its arguments and TX queue empty and use `can_result(report, "rx")`.
+
+### Hybrid interface additions
+
+While both engines are stopped, writes to addresses 2 and 3 preload the
+selected engine's O and I registers for one run. Reads still return status and
+cause. Unwritten registers start at zero. The sender takes SOF and ID bits
+10–4 in O, then ID bits 3–0 and the four-bit DLC in I. The receiver records
+the two parts of the identifier as trace tags, leaving the entire RX FIFO
+available for data. All three new instructions use one word and one clock.
+
+| Instruction | Effect |
+| --- | --- |
+| `SHL O` | Shift O left by one, filling with zero and leaving pins unchanged. |
+| `CAPREG I` | Capture the timestamp, pins and I as a trace tag, including zero. |
+| `CHECK 0,1` | Compare the P0 output latch with synchronized P1. A mismatch stops that engine with cause 11 and releases its pins. |
 
 ## CRC instructions
 

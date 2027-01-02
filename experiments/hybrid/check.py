@@ -46,7 +46,8 @@ def run(modules, mapped, netlist=None):
         for path in files:
             copyfile(path, src / path.name)
         for path in [*ROOT.joinpath("test").glob("*.py"), ROOT / "test/tb.v",
-                     ROOT / "test/Makefile", HERE / "test_hybrid.py", HERE / "hybrid.py"]:
+                     ROOT / "test/Makefile", HERE / "test_hybrid.py", HERE / "hybrid.py",
+                     HERE / "dynamic_can.py", HERE / "test_dynamic_can.py"]:
             copyfile(path, test / path.name)
         env = dict(os.environ)
         # The test Makefile uses $(PWD) for both tb.v and ../src.
@@ -67,5 +68,5 @@ if __name__ == "__main__":
     else:
         routed = "routed" in sys.argv
         netlist = OUT / "physical/routed.v" if routed else None
-        run("test_hybrid" if "quick" in sys.argv else "test_hybrid,test_pair",
+        run("test_hybrid" if "quick" in sys.argv else "test_hybrid,test_pair,test_dynamic_can",
             routed or "mapped" in sys.argv, netlist)

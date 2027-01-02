@@ -147,6 +147,7 @@ module tt_um_protocolforge (
                 9: write_ok = !running && !low_valid && length_a == 0 && !split;
                 default: write_ok = 0;
             endcase
+            2, 3: begin writable = hybrid; write_ok = hybrid && !running; end
             6: write_ok = !running && !low_valid && space;
             7: write_ok = !running && low_valid && space;
             8: write_ok = !running && (hybrid || !wdata[7]);
@@ -339,6 +340,7 @@ module pf_context (
 
     pf_engine engine (
         .clk(clk), .resetn(resetn), .new_image(new_image), .start(start),
+        .arg_write({write_byte && addr == 3, write_byte && addr == 2}), .arg_data(wdata),
         .abort_run(abort_run), .clear_flags(clear_flags),
         .hybrid(hybrid), .ext(ext), .fetch(fetch),
         .length(length), .word(word), .wait_limit(wait_limit),
@@ -350,10 +352,12 @@ module pf_context (
         .stamp(stamp), .pin_out(uio_out), .pin_oe(drive)
     );
 
+    // CAPREG I records the live input register as the trace tag, including zero.
+    wire [15:0] observer_word = hybrid && word == 16'h0301 ? {8'hb0,rx_data} : word;
     pf_observer observer (
         .clk(clk), .resetn(resetn), .init(new_image || start),
         .flush(flush), .clear_flags(clear_flags),
-        .observe(observe), .stopping(stopping), .word(word),
+        .observe(observe), .stopping(stopping), .word(observer_word),
         .win_min(win_min), .win_max(win_max), .win_end(win_end),
         .stamp(stamp), .pins(pins), .prev(prev), .result(result),
         .dt(dt), .sample(sample), .read_trace(read_trace),
