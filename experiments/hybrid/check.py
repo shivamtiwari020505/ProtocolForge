@@ -49,6 +49,9 @@ def run(modules, mapped, netlist=None):
                      ROOT / "test/Makefile", HERE / "test_hybrid.py", HERE / "hybrid.py"]:
             copyfile(path, test / path.name)
         env = dict(os.environ)
+        # The test Makefile uses $(PWD) for both tb.v and ../src.
+        # subprocess cwd changes directories without updating this variable.
+        env["PWD"] = str(test)
         env["PATH"] += os.pathsep + str(Path(site.getuserbase()) / "bin")
         env["PYTHONPATH"] = str(ROOT / "tools") + os.pathsep + env.get("PYTHONPATH", "")
         subprocess.run(["make", "COCOTB_TEST_MODULES=" + modules, "COMPILE_ARGS=" + args,
